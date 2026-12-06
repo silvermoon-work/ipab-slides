@@ -1,6 +1,9 @@
 import { createElement } from "react";
 import { hydrateRoot } from "react-dom/client";
-import { connectWebApp, type WebAppConnection } from "@ipab/web-app-sdk/browser";
+import {
+  connectWebApp,
+  type WebAppConnection,
+} from "@ipab/web-app-sdk/browser";
 import {
   IDENTIFIER_PREFIX,
   type RenderPreviewResult,
