@@ -1,4 +1,4 @@
-import { connectWebApp } from "@ipab/web-app/browser";
+import { connectWebApp } from "@ipab/web-app-sdk/browser";
 import Reveal, { type RevealApi, type RevealConfig } from "reveal.js";
 import Notes from "reveal.js/plugin/notes";
 import "reveal.js/reveal.css";

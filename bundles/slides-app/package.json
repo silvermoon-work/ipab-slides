@@ -20,7 +20,7 @@
     "@ipab/bundle": "catalog:",
     "@ipab/open-sdk": "catalog:",
     "@ipab/slides-spec": "workspace:*",
-    "@ipab/web-app": "catalog:",
+    "@ipab/web-app-sdk": "catalog:",
     "@modelcontextprotocol/sdk": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:",

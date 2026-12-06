@@ -2,7 +2,7 @@
 import { act, createElement } from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { connectWebApp } from "@ipab/web-app/browser";
+import { connectWebApp } from "@ipab/web-app-sdk/browser";
 import { runSlideTemplateViewer } from "../src/server/runtime.js";
 import {
   IDENTIFIER_PREFIX,
@@ -13,7 +13,7 @@ import { TemplateViewer } from "../src/shared/viewer.js";
 vi.mock("../src/server/runtime.js", () => ({
   runSlideTemplateViewer: vi.fn(),
 }));
-vi.mock("@ipab/web-app/browser", () => ({
+vi.mock("@ipab/web-app-sdk/browser", () => ({
   connectWebApp: vi.fn(),
 }));
 

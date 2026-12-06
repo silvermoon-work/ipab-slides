@@ -4,7 +4,7 @@ import {
   defineWebAppMethod,
   MAX_METHOD_RESPONSE_BYTES,
   type WebAppResource,
-} from "@ipab/web-app";
+} from "@ipab/web-app-sdk";
 import { z } from "zod";
 import {
   mimeTypeForPath,

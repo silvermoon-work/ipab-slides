@@ -3,12 +3,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { stringify as stringifyYaml } from "yaml";
 import { slideDeckType, slideTemplateType } from "@ipab/slides-spec";
-import type * as WebAppModule from "@ipab/web-app";
-import type { RunWebAppOptions, WebAppContext } from "@ipab/web-app";
+import type * as WebAppModule from "@ipab/web-app-sdk";
+import type { RunWebAppOptions, WebAppContext } from "@ipab/web-app-sdk";
 
 const capturedCalls: RunWebAppOptions[] = [];
 
-vi.mock("@ipab/web-app", async (importOriginal) => {
+vi.mock("@ipab/web-app-sdk", async (importOriginal) => {
   const actual = await importOriginal<typeof WebAppModule>();
   return {
     ...actual,

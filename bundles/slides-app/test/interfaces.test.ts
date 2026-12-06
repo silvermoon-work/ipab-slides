@@ -1,5 +1,5 @@
 import { createOpenSession } from "@ipab/open-sdk";
-import { runWebApp } from "@ipab/web-app";
+import { runWebApp } from "@ipab/web-app-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
@@ -419,7 +419,7 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
     ).rejects.toThrow();
   });
 
-  it("handles large decks (> 120 KiB inline) over real @ipab/web-app RPC and streaming /resources/*", async () => {
+  it("handles large decks (> 120 KiB inline) over real @ipab/web-app-sdk RPC and streaming /resources/*", async () => {
     const encode = (text: string) => new TextEncoder().encode(text);
     const baseFiles = createSampleFiles();
     const files: Record<string, Uint8Array> = { ...baseFiles };

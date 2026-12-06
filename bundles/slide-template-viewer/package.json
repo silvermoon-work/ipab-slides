@@ -18,9 +18,9 @@
   },
   "dependencies": {
     "@ipab/bundle": "catalog:",
-    "@ipab/bundle-viewer": "catalog:",
+    "@ipab/bundle-viewer-sdk": "catalog:",
     "@ipab/slides-spec": "workspace:*",
-    "@ipab/web-app": "catalog:",
+    "@ipab/web-app-sdk": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:",
     "reveal.js": "catalog:"

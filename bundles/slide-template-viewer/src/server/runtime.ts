@@ -15,7 +15,7 @@ import {
   defineWebAppMethod,
   runWebApp,
   type RunWebAppOptions,
-} from "@ipab/web-app";
+} from "@ipab/web-app-sdk";
 import {
   IDENTIFIER_PREFIX,
   STATE_MARKER,
