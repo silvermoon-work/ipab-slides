@@ -17,7 +17,6 @@ import {
   type SlideDeckSection,
 } from "@ipab/slides-spec";
 import YAML from "yaml";
-import { slidesMcp } from "./mcp.js";
 import {
   applyExactPermutation,
   deleteSectionInputSchema,
@@ -48,7 +47,6 @@ import {
   loadCachedTemplateComponent,
   renderModelDeck,
 } from "./render.js";
-import { slidesWeb } from "./web.js";
 
 export { supportedTypes } from "@ipab/open-sdk";
 
@@ -486,8 +484,6 @@ export const slidesEditor = defineEditor({
     deleteSlide,
     reorderSlides,
   },
-  web: slidesWeb,
-  mcp: slidesMcp,
 });
 
 export const slidesApp = defineOpenApp({ editors: [slidesEditor] });

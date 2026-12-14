@@ -1,9 +1,9 @@
 import { createElement } from "react";
 import { hydrateRoot } from "react-dom/client";
 import {
-  connectWebApp,
-  type WebAppConnection,
-} from "@ipab/web-app-sdk/browser";
+  connectMcpAppView,
+  type McpAppViewClient,
+} from "@ipab/mcp-apps-sdk/view";
 import {
   IDENTIFIER_PREFIX,
   type RenderPreviewResult,
@@ -35,7 +35,9 @@ export function parseRenderPreviewResult(value: unknown): RenderPreviewResult {
 
 export async function hydrateTemplateViewer(
   options: {
-    readonly connect?: () => Promise<WebAppConnection>;
+    readonly connect?: () => Promise<
+      Pick<McpAppViewClient, "callTool" | "close">
+    >;
     readonly signal?: AbortSignal;
     readonly onRecoverableError?: (error: unknown) => void;
   } = {},
@@ -53,7 +55,10 @@ export async function hydrateTemplateViewer(
 
   const connection = await (
     options.connect ??
-    (() => connectWebApp(options.signal ? { signal: options.signal } : {}))
+    (() =>
+      connectMcpAppView({
+        appInfo: { name: "ipab-slide-template-view", version: "0.0.0" },
+      }))
   )();
   if (options.signal?.aborted) {
     connection.close();
@@ -63,8 +68,9 @@ export async function hydrateTemplateViewer(
   const onRenderPayload = async (
     payloadText: string,
   ): Promise<RenderPreviewResult> => {
-    const raw = await connection.request("renderPreview", { payloadText });
-    return parseRenderPreviewResult(raw);
+    const raw = await connection.callTool("renderPreview", { payloadText });
+    if (raw.isError) throw new Error(JSON.stringify(raw.content));
+    return parseRenderPreviewResult(raw.structuredContent);
   };
 
   let root: ReturnType<typeof hydrateRoot>;

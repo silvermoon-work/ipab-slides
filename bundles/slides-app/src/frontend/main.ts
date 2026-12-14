@@ -1,4 +1,4 @@
-import { connectWebApp } from "@ipab/web-app-sdk/browser";
+import { connectMcpAppView } from "@ipab/open-sdk/mcp-apps/view";
 import Reveal, { type RevealApi, type RevealConfig } from "reveal.js";
 import Notes from "reveal.js/plugin/notes";
 import "reveal.js/reveal.css";
@@ -54,7 +54,6 @@ export interface FrontendDeckState {
 
 export interface FrontendWebConnection {
   request(method: string, input: unknown): Promise<unknown>;
-  download?(resourcePath: string): void;
   close(): void;
 }
 
@@ -62,6 +61,48 @@ export interface MountSlidesOptions {
   readonly connect?: () => Promise<FrontendWebConnection>;
   readonly createReveal?: (element: HTMLElement) => RevealApi;
   readonly pollIntervalMs?: number;
+}
+
+export async function connectSlidesView(): Promise<FrontendWebConnection> {
+  const view = await connectMcpAppView({
+    appInfo: { name: "ipab-slides-view", version: "0.0.0" },
+  });
+  return {
+    async request(method, input) {
+      if (!isObject(input) && input !== null) {
+        throw new Error("Slides view requests require an object");
+      }
+      let result = await view.callTool(method, input ?? {});
+      const parts: string[] = [];
+      let expectedOffset = 0;
+      for (;;) {
+        if (result.isError) throw new Error(JSON.stringify(result.content));
+        const chunk = result.structuredContent;
+        if (
+          !chunk ||
+          typeof chunk.resultId !== "string" ||
+          typeof chunk.json !== "string" ||
+          (chunk.nextOffset !== null &&
+            (typeof chunk.nextOffset !== "number" ||
+              chunk.nextOffset !== expectedOffset + chunk.json.length ||
+              chunk.json.length === 0))
+        ) {
+          throw new Error(`Invalid view result for ${method}`);
+        }
+        parts.push(chunk.json);
+        expectedOffset += chunk.json.length;
+        if (chunk.nextOffset === null) break;
+        result = await view.callTool("readViewResult", {
+          resultId: chunk.resultId,
+          offset: chunk.nextOffset,
+        });
+      }
+      return JSON.parse(parts.join("")) as unknown;
+    },
+    close: () => {
+      view.close();
+    },
+  };
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -356,7 +397,7 @@ export async function mountSlidesApp(
     throw new Error("Slides HUD elements are missing from index.html");
   }
 
-  const connection = await (options.connect ?? (() => connectWebApp()))();
+  const connection = await (options.connect ?? connectSlidesView)();
 
   let currentState: FrontendDeckState;
   let currentRevision = -1;
@@ -584,11 +625,6 @@ export async function mountSlidesApp(
 
   btnExport.addEventListener("click", () => {
     void runAction(async () => {
-      if (typeof connection.download === "function") {
-        connection.download("/resources/export.html");
-        showStatus("Exporting HTML...");
-        return;
-      }
       const exported = parseExportHtml(
         await connection.request("exportHtml", null),
       );

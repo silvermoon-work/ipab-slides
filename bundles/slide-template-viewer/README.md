@@ -14,13 +14,20 @@ From the repository root, using the configured Node and pnpm versions:
 
 ```powershell
 pnpm exec turbo run build --filter=@ipab/slide-template-viewer
-node apps\cli\dist\main.js bundle import bundles\slide-template-viewer\dist\app.car
-node apps\cli\dist\main.js exec <viewer-app-cid> <template-cid-or-folder> --no-open
+pnpm --filter @ipab/slide-template-viewer exec ipab bundle import dist/app.car
+pnpm --filter @ipab/slide-template-viewer exec ipab exec <viewer-app-cid> <template-cid-or-folder>
 ```
 
 The App accepts one `slide-template` Bundle CID or local folder (`--folder PATH`
-is also supported). Folder mode uses the standard Bundle Viewer live preview;
-CID mode is immutable.
+is also supported). Content is loaded once when the session starts; reopen the
+viewer to pick up local folder changes. CID mode is immutable.
+
+The viewer uses `@ipab/app-sdk` for Bundle reads and `@ipab/mcp-apps-sdk` for a
+zero-port `ipab.mcp` connection. The `view_template` tool opens the
+self-contained `ui://ipab-slide-template/index.html` resource. Its browser
+client calls the app-only `renderPreview` tool through `connectMcpAppView`;
+there is no local HTTP server. The legacy `--no-open` argument is accepted for
+compatibility but browser presentation is now controlled by the MCP Host.
 
 ## Limits
 

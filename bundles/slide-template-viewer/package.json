@@ -17,13 +17,14 @@
     "test-coverage": "node scripts/test-coverage.mjs"
   },
   "dependencies": {
+    "@ipab/app-sdk": "catalog:",
     "@ipab/bundle": "catalog:",
-    "@ipab/bundle-viewer-sdk": "catalog:",
+    "@ipab/mcp-apps-sdk": "catalog:",
     "@ipab/slides-spec": "workspace:*",
-    "@ipab/web-app-sdk": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:",
-    "reveal.js": "catalog:"
+    "reveal.js": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@ipab/bundle-builder": "catalog:",

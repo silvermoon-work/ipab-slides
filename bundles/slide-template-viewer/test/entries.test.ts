@@ -2,7 +2,10 @@
 import { act, createElement } from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { connectWebApp } from "@ipab/web-app-sdk/browser";
+import {
+  connectMcpAppView,
+  type McpAppViewClient,
+} from "@ipab/mcp-apps-sdk/view";
 import { runSlideTemplateViewer } from "../src/server/runtime.js";
 import {
   IDENTIFIER_PREFIX,
@@ -13,8 +16,8 @@ import { TemplateViewer } from "../src/shared/viewer.js";
 vi.mock("../src/server/runtime.js", () => ({
   runSlideTemplateViewer: vi.fn(),
 }));
-vi.mock("@ipab/web-app-sdk/browser", () => ({
-  connectWebApp: vi.fn(),
+vi.mock("@ipab/mcp-apps-sdk/view", () => ({
+  connectMcpAppView: vi.fn(),
 }));
 
 const argv = process.argv;
@@ -124,19 +127,28 @@ describe("standard Viewer entry points", { tags: ["unit"] }, () => {
 
     const close = vi.fn();
     const request = vi.fn().mockResolvedValue({
-      ok: true,
-      html: '<div class="hero"><h1>Updated</h1></div>',
+      structuredContent: {
+        ok: true,
+        html: '<div class="hero"><h1>Updated</h1></div>',
+      },
     });
-    vi.mocked(connectWebApp).mockResolvedValue({
-      request,
-      download: vi.fn(),
-      onEvent: vi.fn(() => () => {}),
+    vi.mocked(connectMcpAppView).mockResolvedValue({
+      hostContext: {},
+      hostCapabilities: {},
+      closed: false,
+      callTool: request,
+      readResource: vi.fn(),
+      updateModelContext: vi.fn(),
+      scheduleModelContext: vi.fn(),
+      sendMessage: vi.fn(),
+      notifySizeChanged: vi.fn(),
+      startPolling: vi.fn(),
       close,
-    });
+    } satisfies McpAppViewClient);
 
     const mod = await import("../src/web/main.js");
     await vi.waitFor(() => {
-      expect(connectWebApp).toHaveBeenCalled();
+      expect(connectMcpAppView).toHaveBeenCalled();
     });
     // Allow React hydrateRoot to commit and attach event handlers
     await act(async () => {
@@ -157,9 +169,11 @@ describe("standard Viewer entry points", { tags: ["unit"] }, () => {
       editor.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
-    await vi.waitFor(() => {
-      expect(request).toHaveBeenCalledWith("renderPreview", {
-        payloadText: nextPayload,
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(request).toHaveBeenCalledWith("renderPreview", {
+          payloadText: nextPayload,
+        });
       });
     });
     await vi.waitFor(() => {
@@ -206,9 +220,7 @@ describe("standard Viewer entry points", { tags: ["unit"] }, () => {
         signal: controller.signal,
         connect: () =>
           Promise.resolve({
-            request: vi.fn(),
-            download: vi.fn(),
-            onEvent: vi.fn(() => () => {}),
+            callTool: vi.fn(),
             close: abortClose,
           }),
       }),
@@ -223,7 +235,7 @@ describe("standard Viewer entry points", { tags: ["unit"] }, () => {
       const data = makeViewData();
       document.body.innerHTML = `<div id="ipab-viewer"></div><script id="ipab-viewer-state" type="application/json">${JSON.stringify(data)}</script>`;
       vi.spyOn(console, "error").mockImplementation(() => {});
-      vi.mocked(connectWebApp).mockRejectedValue(failure);
+      vi.mocked(connectMcpAppView).mockRejectedValue(failure);
       await import("../src/web/main.js");
       await vi.waitFor(() => {
         expect(document.querySelector('[role="alert"]')).not.toBeNull();

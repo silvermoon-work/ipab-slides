@@ -16,11 +16,22 @@ slide-deck Bundles (`slideDeckType`) with `reveal.js` and MCP.
 - **MCP Interface**: Exposes `read_deck`, `list_templates`, `update_deck_meta`,
   `upsert_section`, `delete_section`, `reorder_sections`, `upsert_slide`,
   `delete_slide`, `reorder_slides`, `checkpoint_deck`, and `finish_deck`.
-- **Web Interface**: Bundled offline `reveal.js` presentation viewer with
-  section-aware HUD, read-only collapsible Plan & Outline drawer, Notes plugin,
-  0-slide outline support, live polling sync on revision changes, inline
-  data-URI asset resolution, standalone HTML export (excluding authoring `plan`
-  notes), checkpoint, and finish controls.
+- **MCP App View**: A self-contained `ui://ipab-slides/index.html` resource,
+  served through `@ipab/open-sdk/mcp-apps` over the zero-port `ipab.mcp`
+  channel. The browser uses `connectMcpAppView`, with no local HTTP server or
+  Web RPC. Bundled offline `reveal.js` presentation viewer with section-aware
+  HUD, read-only collapsible Plan & Outline drawer, Notes plugin, 0-slide
+  outline support, live polling sync on revision changes, inline data-URI asset
+  resolution, standalone HTML export (excluding authoring `plan` notes),
+  checkpoint, and finish controls.
+
+View-only tools are marked with `visibility: ["app"]`. Their structured results
+contain JSON chunks (`resultId`, `json`, `nextOffset`); use `readViewResult` to
+continue until `nextOffset` is null, then concatenate and parse. Each chunk has
+at most 128 Ki characters, keeping even escaped JSON below the 1 MiB IPC frame
+limit. The latest four immutable results are retained per session; an expired
+result reports an error and must be requested again. Assets remain inline data
+URIs, and exports are downloaded as browser Blobs without HTTP resource URLs.
 
 ## Scripts
 

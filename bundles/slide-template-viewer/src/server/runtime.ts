@@ -12,10 +12,12 @@ import {
 } from "@ipab/bundle/data";
 import { slideTemplateType } from "@ipab/slides-spec";
 import {
-  defineWebAppMethod,
-  runWebApp,
-  type RunWebAppOptions,
-} from "@ipab/web-app-sdk";
+  defineMcpApp,
+  startMcpApp,
+  type StartMcpAppOptions,
+} from "@ipab/mcp-apps-sdk";
+import type { IpabAppContext } from "@ipab/app-sdk";
+import { z } from "zod";
 import {
   IDENTIFIER_PREFIX,
   STATE_MARKER,
@@ -31,51 +33,20 @@ const DEFAULT_FRONTEND_ROOT = "resources/web";
 const MAX_STATE_BYTES = 1024 * 1024;
 
 export interface RunSlideTemplateViewerOptions extends Omit<
-  RunWebAppOptions,
-  "renderFrontend" | "handlers" | "frontendRoot"
+  StartMcpAppOptions,
+  "mcpApp" | "context"
 > {
+  readonly context: IpabAppContext;
   readonly contentCid?: string;
   readonly folder?: string;
   readonly source?: string;
   readonly frontendRoot?: string;
 }
 
-type RenderPreviewWireResult =
-  { ok: true; html: string } | { ok: false; errors: string[] };
-
-const renderPreviewRequestParser = {
-  parse(value: unknown): { payloadText: string } {
-    if (
-      typeof value !== "object" ||
-      value === null ||
-      Array.isArray(value) ||
-      typeof (value as Record<string, unknown>).payloadText !== "string"
-    ) {
-      throw new Error("Expected renderPreview request with payloadText string");
-    }
-    return { payloadText: (value as { payloadText: string }).payloadText };
-  },
-};
-
-const renderPreviewResponseParser = {
-  parse(value: unknown): RenderPreviewWireResult {
-    if (typeof value !== "object" || value === null || Array.isArray(value)) {
-      throw new Error("Expected renderPreview response object");
-    }
-    const record = value as Record<string, unknown>;
-    if (record.ok === true && typeof record.html === "string") {
-      return { ok: true, html: record.html };
-    }
-    if (
-      record.ok === false &&
-      Array.isArray(record.errors) &&
-      record.errors.every((item): item is string => typeof item === "string")
-    ) {
-      return { ok: false, errors: [...record.errors] };
-    }
-    throw new Error("Invalid renderPreview response");
-  },
-};
+export const TEMPLATE_VIEW_URI = "ui://ipab-slide-template/index.html";
+const renderPreviewRequestParser = z
+  .object({ payloadText: z.string() })
+  .strict();
 
 async function readStreamBytes(
   stream: ReadableStream<Uint8Array>,
@@ -201,8 +172,14 @@ export async function loadSlideTemplateBundle(
   const expectedSchema = await encodeSchema(slideTemplateType);
   const readFile = options.folder
     ? await createFolderReader(options.folder, signal)
-    : (path: string) =>
-        options.context.readFile(options.contentCid!, path, { signal });
+    : async (path: string) => {
+        const node = await options.context.get(options.contentCid!, path, {
+          signal,
+        });
+        if (node.type !== "file")
+          throw new Error(`Expected Bundle file: ${path}`);
+        return node.content;
+      };
 
   const bundleManifest = parseBundleManifest(
     await readStreamBytes(await readFile(".bundle.yaml"), signal),
@@ -264,66 +241,99 @@ export async function runSlideTemplateViewer(
   const prepared = await loadSlideTemplateBundle(options, signal);
   const serializedState = JSON.stringify(prepared.viewData);
 
-  const handlers = {
-    renderPreview: defineWebAppMethod({
-      request: renderPreviewRequestParser,
-      response: renderPreviewResponseParser,
-      handle({ payloadText }) {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(payloadText);
-        } catch (error: unknown) {
-          const message =
-            error instanceof Error ? error.message : String(error);
-          return { ok: false, errors: [`Invalid JSON: ${message}`] };
-        }
-        const result = prepared.renderPayload(parsed);
-        return result.ok
-          ? { ok: true, html: result.html }
-          : { ok: false, errors: [...result.errors] };
-      },
-    }),
+  const renderPreview = ({ payloadText }: { payloadText: string }) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payloadText);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, errors: [`Invalid JSON: ${message}`] };
+    }
+    const result = prepared.renderPayload(parsed);
+    return result.ok
+      ? { ok: true, html: result.html }
+      : { ok: false, errors: [...result.errors] };
   };
 
   try {
-    await runWebApp({
-      ...options,
-      frontendRoot,
-      handlers,
-      async renderFrontend({ signal: requestSignal }) {
-        const indexBytes = await readStreamBytes(
-          await options.context.readFile(
-            options.context.appCid,
-            `${frontendRoot}/index.html`,
-            { signal: requestSignal },
-          ),
-          requestSignal,
-        );
-        const page = new TextDecoder("utf-8", { fatal: true }).decode(
-          indexBytes,
-        );
-        if (
-          page.split(VIEWER_MARKER).length !== 2 ||
-          page.split(STATE_MARKER).length !== 2
-        ) {
-          throw new Error(
-            "Frontend requires exactly one viewer and state marker",
-          );
-        }
-        const viewerHtml = renderToString(
-          createElement(TemplateViewer, prepared.viewData),
-          { identifierPrefix: IDENTIFIER_PREFIX },
-        );
-        requestSignal.throwIfAborted();
-        return page
-          .replace(
-            STATE_MARKER,
-            () =>
-              `<script id="ipab-viewer-state" type="application/json">${escapeInlineJson(serializedState)}</script>`,
-          )
-          .replace(VIEWER_MARKER, () => viewerHtml);
-      },
+    const mcpApp = defineMcpApp({
+      serverInfo: { name: "ipab-slide-template-viewer", version: "0.0.0" },
+      views: [
+        {
+          name: "template",
+          resourceUri: TEMPLATE_VIEW_URI,
+          async renderHtml({ readAppAsset, signal: requestSignal }) {
+            if (!readAppAsset) throw new Error("Missing App asset reader");
+            const indexBytes = await readAppAsset(
+              `${frontendRoot}/index.html`,
+              requestSignal ? { signal: requestSignal } : {},
+            );
+            const page = new TextDecoder("utf-8", { fatal: true }).decode(
+              indexBytes,
+            );
+            if (
+              page.split(VIEWER_MARKER).length !== 2 ||
+              page.split(STATE_MARKER).length !== 2
+            ) {
+              throw new Error(
+                "Frontend requires exactly one viewer and state marker",
+              );
+            }
+            const viewerHtml = renderToString(
+              createElement(TemplateViewer, prepared.viewData),
+              { identifierPrefix: IDENTIFIER_PREFIX },
+            );
+            requestSignal?.throwIfAborted();
+            return page
+              .replace(
+                STATE_MARKER,
+                () =>
+                  `<script id="ipab-viewer-state" type="application/json">${escapeInlineJson(serializedState)}</script>`,
+              )
+              .replace(VIEWER_MARKER, () => viewerHtml);
+          },
+        },
+      ],
+      tools: [
+        {
+          name: "view_template",
+          description:
+            "Open the slide template viewer with metadata, schema, example and live preview.",
+          inputSchema: z.object({}).strict(),
+          viewUri: TEMPLATE_VIEW_URI,
+          visibility: ["model", "app"],
+          annotations: { readOnlyHint: true, openWorldHint: false },
+          handler() {
+            return {
+              content: [
+                { type: "text", text: prepared.viewData.manifest.title },
+              ],
+            };
+          },
+        },
+        {
+          name: "renderPreview",
+          description:
+            "Validate a JSON payload and render a slide template preview.",
+          inputSchema: renderPreviewRequestParser,
+          visibility: ["app"],
+          handler(input) {
+            return {
+              content: [],
+              structuredContent: renderPreview(
+                renderPreviewRequestParser.parse(input),
+              ),
+            };
+          },
+        },
+      ],
     });
+    const running = await startMcpApp({
+      ...options,
+      signal,
+      mcpApp,
+    });
+    await running.closed;
   } finally {
     lifetime.abort();
   }

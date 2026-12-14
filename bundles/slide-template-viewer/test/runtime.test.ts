@@ -3,18 +3,22 @@ import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { stringify as stringifyYaml } from "yaml";
 import { slideDeckType, slideTemplateType } from "@ipab/slides-spec";
-import type * as WebAppModule from "@ipab/web-app-sdk";
-import type { RunWebAppOptions, WebAppContext } from "@ipab/web-app-sdk";
+import {
+  createAppAssetReader,
+  type StartMcpAppOptions,
+} from "@ipab/mcp-apps-sdk";
+import type * as McpAppModule from "@ipab/mcp-apps-sdk";
+import type { IpabAppContext } from "@ipab/app-sdk";
 
-const capturedCalls: RunWebAppOptions[] = [];
+const capturedCalls: StartMcpAppOptions[] = [];
 
-vi.mock("@ipab/web-app-sdk", async (importOriginal) => {
-  const actual = await importOriginal<typeof WebAppModule>();
+vi.mock("@ipab/mcp-apps-sdk", async (importOriginal) => {
+  const actual = await importOriginal<typeof McpAppModule>();
   return {
     ...actual,
-    runWebApp: vi.fn((options: RunWebAppOptions) => {
+    startMcpApp: vi.fn((options: StartMcpAppOptions) => {
       capturedCalls.push(options);
-      return Promise.resolve();
+      return Promise.resolve({ closed: Promise.resolve() });
     }),
   };
 });
@@ -95,17 +99,42 @@ function makeStream(text: string): ReadableStream<Uint8Array> {
 function makeWebAppContext(
   filesByCid: Record<string, Record<string, string>>,
   appCid = "bafy-app",
-): WebAppContext {
+): IpabAppContext {
   return {
+    abiVersion: 1,
     appCid,
-    readFile: vi.fn((rootCid: string, path: string) => {
+    capabilities: new Set(["ipab.mcp"]),
+    put: vi.fn(() => Promise.reject(new Error("Viewer does not write"))),
+    openChannel: vi.fn(() => Promise.reject(new Error("Mocked startMcpApp"))),
+    get: vi.fn((rootCid: string, path?: string) => {
       const files = filesByCid[rootCid];
-      const value = files?.[path];
+      const value = path === undefined ? undefined : files?.[path];
       if (value === undefined) {
         return Promise.reject(new Error(`Missing ${rootCid}:${path}`));
       }
-      return Promise.resolve(makeStream(value));
+      return Promise.resolve({
+        type: "file" as const,
+        cid: rootCid,
+        content: makeStream(value),
+      });
     }),
+  };
+}
+
+function renderFrontend(call: StartMcpAppOptions) {
+  return call.mcpApp.views[0]!.renderHtml({
+    readAppAsset: createAppAssetReader(call.context!),
+    signal: new AbortController().signal,
+  });
+}
+
+function previewTool(call: StartMcpAppOptions) {
+  const tool = call.mcpApp.tools.find((item) => item.name === "renderPreview")!;
+  return {
+    async invoke(input: unknown, context: { signal: AbortSignal }) {
+      return (await tool.handler(tool.inputSchema.parse(input), context))
+        .structuredContent;
+    },
   };
 }
 
@@ -153,12 +182,15 @@ describe("slide-template viewer runtime", { tags: ["unit"] }, () => {
 
     expect(capturedCalls).toHaveLength(1);
     const call = capturedCalls[0]!;
-    expect(call.frontendRoot).toBe("resources/web");
+    expect(call.mcpApp.views[0]?.resourceUri).toBe(
+      "ui://ipab-slide-template/index.html",
+    );
+    expect(
+      call.mcpApp.tools.find((item) => item.name === "view_template")?.viewUri,
+    ).toBe("ui://ipab-slide-template/index.html");
 
     // Verify SSR renderFrontend injects viewer HTML and escaped JSON state
-    const html = await call.renderFrontend!({
-      signal: new AbortController().signal,
-    });
+    const html = await renderFrontend(call);
     expect(html).toContain("Hero Demo");
     expect(html).toContain("Initial Title");
     expect(html).toContain(
@@ -168,7 +200,7 @@ describe("slide-template viewer runtime", { tags: ["unit"] }, () => {
     expect(html).not.toContain("<!--ipab-viewer-state-->");
 
     // Verify renderPreview RPC handler with valid payload, invalid JSON, and invalid schema
-    const renderPreview = call.handlers.renderPreview!;
+    const renderPreview = previewTool(call);
     const rpcCall = {
       signal: new AbortController().signal,
       emit: vi.fn(),
@@ -225,9 +257,7 @@ describe("slide-template viewer runtime", { tags: ["unit"] }, () => {
     });
 
     expect(capturedCalls).toHaveLength(1);
-    const html = await capturedCalls[0]!.renderFrontend!({
-      signal: new AbortController().signal,
-    });
+    const html = await renderFrontend(capturedCalls[0]!);
     expect(html).toContain("Initial Title");
   });
 
@@ -278,11 +308,9 @@ describe("slide-template viewer runtime", { tags: ["unit"] }, () => {
       context: wrongTypeContext,
       contentCid: "bafy-template",
     });
-    await expect(
-      capturedCalls[0]!.renderFrontend!({
-        signal: new AbortController().signal,
-      }),
-    ).rejects.toThrow("Frontend requires exactly one viewer and state marker");
+    await expect(renderFrontend(capturedCalls[0]!)).rejects.toThrow(
+      "Frontend requires exactly one viewer and state marker",
+    );
 
     await expect(
       runSlideTemplateViewer({

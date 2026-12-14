@@ -4,10 +4,19 @@ import { resolve } from "node:path";
 import type { RevealApi } from "reveal.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  connectMcpAppView,
+  type McpAppViewClient,
+} from "@ipab/open-sdk/mcp-apps/view";
+import {
+  connectSlidesView,
   mountSlidesApp,
   type FrontendDeckState,
   type FrontendWebConnection,
 } from "../src/frontend/main.js";
+
+vi.mock("@ipab/open-sdk/mcp-apps/view", () => ({
+  connectMcpAppView: vi.fn(),
+}));
 
 const INDEX_HTML = readFileSync(resolve(process.cwd(), "index.html"), "utf8");
 
@@ -645,9 +654,11 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
     mounted.destroy();
   });
 
-  it("polls lightweight getDeckRevision without re-fetching getDeckState when unchanged, and uses streaming download for export", async () => {
+  it("polls lightweight getDeckRevision without re-fetching unchanged state, and exports through MCP", async () => {
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
     let serverState = makeState(0, "Streaming Deck");
-    const download = vi.fn();
     const request = vi.fn((method: string) => {
       if (method === "getDeckRevision") {
         return Promise.resolve({ revision: serverState.revision });
@@ -655,11 +666,17 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
       if (method === "getDeckState") {
         return Promise.resolve(serverState);
       }
+      if (method === "exportHtml") {
+        return Promise.resolve({
+          filename: "deck.html",
+          html: "<html>Deck</html>",
+        });
+      }
       throw new Error(`Unexpected method: ${method}`);
     });
     const { api } = createMockReveal(true);
     const mounted = await mountSlidesApp(document, window, {
-      connect: () => Promise.resolve({ request, download, close: vi.fn() }),
+      connect: () => Promise.resolve({ request, close: vi.fn() }),
       createReveal: () => api,
       pollIntervalMs: 400,
     });
@@ -678,16 +695,16 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
       request.mock.calls.filter(([method]) => method === "getDeckState"),
     ).toHaveLength(1);
 
-    // Export HTML uses host streaming download without calling exportHtml RPC
     document.getElementById("btn-export")!.click();
     await vi.waitFor(() => {
-      expect(download).toHaveBeenCalledWith("/resources/export.html");
+      expect(request).toHaveBeenCalledWith("exportHtml", null);
     });
     expect(
       request.mock.calls.filter(([method]) => method === "exportHtml"),
-    ).toHaveLength(0);
+    ).toHaveLength(1);
 
     // Revision change triggers exactly one getDeckState refresh
+    expect(click).toHaveBeenCalledOnce();
     serverState = makeState(1, "Streaming Deck Updated");
     await vi.advanceTimersByTimeAsync(400);
     expect(
@@ -698,5 +715,81 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
     );
 
     mounted.destroy();
+  });
+
+  describe("MCP view connection", { tags: ["unit"] }, () => {
+    function mockView() {
+      const view = {
+        hostContext: {},
+        hostCapabilities: {},
+        closed: false,
+        callTool: vi.fn<McpAppViewClient["callTool"]>(),
+        readResource: vi.fn(),
+        updateModelContext: vi.fn(),
+        scheduleModelContext: vi.fn(),
+        sendMessage: vi.fn(),
+        notifySizeChanged: vi.fn(),
+        startPolling: vi.fn(),
+        close: vi.fn(),
+      } satisfies McpAppViewClient;
+      vi.mocked(connectMcpAppView).mockResolvedValue(view);
+      return view;
+    }
+
+    it("reassembles immutable chunks and closes the SDK client", async () => {
+      const view = mockView();
+      view.callTool
+        .mockResolvedValueOnce({
+          structuredContent: {
+            resultId: "result",
+            json: '{"title":',
+            nextOffset: 9,
+          },
+        })
+        .mockResolvedValueOnce({
+          structuredContent: {
+            resultId: "result",
+            json: '"Large Deck"}',
+            nextOffset: null,
+          },
+        });
+      const connection = await connectSlidesView();
+      expect(await connection.request("getDeckState", null)).toEqual({
+        title: "Large Deck",
+      });
+      expect(view.callTool).toHaveBeenNthCalledWith(1, "getDeckState", {});
+      expect(view.callTool).toHaveBeenNthCalledWith(2, "readViewResult", {
+        resultId: "result",
+        offset: 9,
+      });
+      connection.close();
+      expect(view.close).toHaveBeenCalledOnce();
+    });
+
+    it("surfaces host and malformed-chunk errors rather than returning success", async () => {
+      const view = mockView();
+      const connection = await connectSlidesView();
+      view.callTool.mockResolvedValueOnce({
+        isError: true,
+        content: [{ type: "text", text: "Access denied" }],
+      });
+      await expect(connection.request("getDeckState", {})).rejects.toThrow(
+        "Access denied",
+      );
+      view.callTool.mockResolvedValueOnce({
+        structuredContent: { resultId: "r", json: "{}", nextOffset: 0 },
+      });
+      await expect(connection.request("getDeckState", {})).rejects.toThrow(
+        "Invalid view result",
+      );
+      view.callTool.mockResolvedValueOnce({});
+      await expect(connection.request("getDeckState", {})).rejects.toThrow(
+        "Invalid view result",
+      );
+      await expect(
+        connection.request("getDeckState", "invalid"),
+      ).rejects.toThrow("require an object");
+      connection.close();
+    });
   });
 });

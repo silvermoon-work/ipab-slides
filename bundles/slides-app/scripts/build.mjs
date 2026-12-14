@@ -37,6 +37,7 @@ try {
       cli,
       "--state-dir",
       join(work, "state"),
+      "bundle",
       "build",
       join(root, "dist", "prepared-app"),
       "--output",
