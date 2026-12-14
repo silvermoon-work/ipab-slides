@@ -36,3 +36,20 @@
   - `@ipab/slide-template-viewer`：Stmts `95.28%` | Branch `91.11%` | Funcs `98.21%` | Lines `96.49%`
   - `@ipab/slides-app`：Stmts `98.46%` | Branch `92.47%` | Funcs `98.5%` | Lines `99.51%`
 
+## 本机验收反馈修复（2026-12-14）
+
+- 增量源码提交：`a8571728d38e70c076736f8dd6233f30c6c7a467`，基于上述原始实现；没有修改 SDK、后端工具契约或接受策略。
+- 侧边视图：固定使用 reveal.js 分页模式（`scrollActivationWidth: 0`），避免跨越响应式阈值时重写幻灯片 DOM。真实 reveal.js 回归测试复现了旧行为在窄面板轮询更新后保留已脱离 DOM 的当前页引用；修复后覆盖宽窄切换、隐藏后显示、翻页、大纲导航、视图模式、实时重排与空 deck 转换。
+- 上下文气泡：文本摘要改为以页码和 slide ID 开头，如 `2/5: why-open-slides (play)`，让宿主截断后的标签仍可区分当前页；保留原有 `structuredContent`。当前 SDK 没有独立的附件标题字段，宿主生成的 `UI Data` 标签没有在本仓库中改名或通过丢弃结构化数据规避。
+- 测试变更：`bundles/slides-app/test/frontend.test.ts` 新增 7 个真实 reveal.js 行为回归用例；更新 `TC-01` 的非空/空 deck 文本断言，以及 `TC-02` 翻页和模式切换后的摘要前缀断言。未删除现有用例。
+- README 同步说明分页布局及选择优先的上下文摘要。
+
+### 本次实际执行的门禁
+
+- 环境：Node `26.15.0`（与 `.node-version` 一致）、pnpm `11.28.12`。
+- 针对性前端测试：19/19 通过。
+- `TURBO_FORCE=true pnpm check`：退出码 0；格式化、构建、严格类型检查、lint 和 13 个测试文件中的 94 个测试全部通过，Turbo 任务均强制实际执行而非重放缓存。
+- `TURBO_FORCE=true pnpm test-coverage`：退出码 0；94/94 测试通过，各包四项全局覆盖率与上表一致，均达到 90% 门槛。
+- 完整本机输出保存在本验收会话交付物中的 `slides-final-check.log`、`slides-final-coverage.log`；旧行为复现及修复验证见 `sidebar-rendering-regression.log`。
+- 本地 IPAB 实际视图与用户操作结果、尚未完成的端到端用例，单独记录于 deployment Ledger；不以这些自动化门禁代替部署接受。
+
