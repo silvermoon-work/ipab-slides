@@ -24,6 +24,7 @@ try {
       cli,
       "--state-dir",
       join(work, "state"),
+      "bundle",
       "build",
       fileURLToPath(new URL("../dist/prepared-app/", import.meta.url)),
       "--output",

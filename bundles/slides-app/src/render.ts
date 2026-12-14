@@ -1,4 +1,4 @@
-import type { OpenBundleReader } from "@ipab/open-sdk";
+import type { OpenBundleReader } from "@ipab/open-sdk/editor";
 import {
   createDefaultHostModules,
   flattenDeckSlides,

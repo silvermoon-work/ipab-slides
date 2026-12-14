@@ -1,12 +1,10 @@
-import { createOpenSession } from "@ipab/open-sdk";
-import { runWebApp } from "@ipab/web-app-sdk";
+import { createOpenSession } from "@ipab/open-sdk/editor";
+import { createEditorMcpServer } from "@ipab/open-sdk/mcp-apps";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
 import YAML from "yaml";
-import { slidesApp } from "../src/app.js";
-import { slidesMcp } from "../src/mcp.js";
-import { slidesWeb } from "../src/web.js";
+import { slidesEditor, SLIDES_VIEW_URI } from "../src/app.js";
 import {
   createMemoryStorage,
   createOutlineOnlyDeck,
@@ -17,17 +15,42 @@ import {
   SLIDE_PLAN_SENTINEL,
 } from "./fixtures.js";
 
-describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
-  it("exposes all MCP tools and returns clean errors on invalid edits", async () => {
-    const { storage, bundleCid, checkpoints, submitted } =
-      createMemoryStorage();
+const MOCK_VIEW_HTML = "<!doctype html><html><body>Slides View</body></html>";
+
+function mockReadAppAsset(path: string): Promise<Uint8Array> {
+  if (path === "resources/web/index.html") {
+    return Promise.resolve(new TextEncoder().encode(MOCK_VIEW_HTML));
+  }
+  return Promise.reject(new Error(`Missing app asset: ${path}`));
+}
+
+function parseResultJson<T>(result: unknown): T {
+  const record = result as {
+    content?: { type: string; text?: string }[];
+    structuredContent?: unknown;
+  };
+  if (record.structuredContent !== undefined) {
+    return record.structuredContent as T;
+  }
+  const text = record.content?.[0]?.text;
+  if (typeof text !== "string") {
+    throw new Error("Expected text or structuredContent in tool result");
+  }
+  return JSON.parse(text) as T;
+}
+
+describe("MCP Apps Editor interface", { tags: ["unit"] }, () => {
+  it("exposes all queries, operators, built-in save/close tools, and ui:// view resource", async () => {
+    const { storage, bundleCid, savedCids, submitted } = createMemoryStorage();
     const session = await createOpenSession({
-      app: slidesApp,
+      editor: slidesEditor,
       bundleCid,
       storage,
     });
 
-    const server = slidesMcp(session);
+    const server = createEditorMcpServer(slidesEditor, session, {
+      readAppAsset: mockReadAppAsset,
+    });
     const client = new Client({ name: "test-client", version: "0.0.0" });
     const [clientTransport, serverTransport] =
       InMemoryTransport.createLinkedPair();
@@ -39,33 +62,44 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
     try {
       const tools = await client.listTools();
       expect(tools.tools.map((t) => t.name).sort()).toEqual([
-        "checkpoint_deck",
+        "close",
         "delete_section",
         "delete_slide",
-        "finish_deck",
+        "export_html",
         "list_templates",
         "read_deck",
+        "render_deck",
         "reorder_sections",
         "reorder_slides",
+        "save",
+        "session_state",
+        "session_suspend",
         "update_deck_meta",
         "upsert_section",
         "upsert_slide",
       ]);
 
+      // Declared MCP Apps view resource is readable via ui:// URI
+      const resources = await client.listResources();
+      expect(resources.resources.map((r) => r.uri)).toContain(SLIDES_VIEW_URI);
+      const viewResource = await client.readResource({ uri: SLIDES_VIEW_URI });
+      const firstContent = viewResource.contents[0];
+      expect(
+        firstContent && "text" in firstContent ? firstContent.text : undefined,
+      ).toBe(MOCK_VIEW_HTML);
+
       const readRes = await client.callTool({
         name: "read_deck",
         arguments: {},
       });
-      const readData = JSON.parse(
-        (readRes.content as { type: string; text: string }[])[0]!.text,
-      ) as {
+      const readData = parseResultJson<{
         deck: {
           title: string;
           plan?: string;
           sections: { id: string; plan?: string; slides: { id: string }[] }[];
         };
         templates: unknown[];
-      };
+      }>(readRes);
       expect(readData.deck.title).toBe("Quarterly Architecture Review");
       expect(readData.deck.plan).toContain(DECK_PLAN_SENTINEL);
       expect(readData.deck.sections).toHaveLength(2);
@@ -75,13 +109,50 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
         name: "list_templates",
         arguments: {},
       });
-      const listData = JSON.parse(
-        (listRes.content as { type: string; text: string }[])[0]!.text,
-      ) as { templates: { alias: string }[] };
+      const listData = parseResultJson<{ templates: { alias: string }[] }>(
+        listRes,
+      );
       expect(listData.templates.map((t) => t.alias)).toEqual([
         "bullet-list",
         "title-hero",
       ]);
+
+      const expectedSvgB64 = Buffer.from(SAMPLE_SVG, "utf8").toString("base64");
+      const renderRes = await client.callTool({
+        name: "render_deck",
+        arguments: { revision: 0 },
+      });
+      const rendered = parseResultJson<{
+        title: string;
+        sectionsHtml: string;
+        slides: { id: string; sectionId: string; sectionTitle: string }[];
+      }>(renderRes);
+      expect(rendered.slides).toHaveLength(2);
+      expect(rendered.sectionsHtml).toContain(
+        `data:image/svg+xml;base64,${expectedSvgB64}`,
+      );
+      expect(rendered.sectionsHtml).not.toContain(DECK_PLAN_SENTINEL);
+      expect(rendered.sectionsHtml).not.toContain(SECTION_PLAN_SENTINEL);
+      expect(rendered.sectionsHtml).not.toContain(SLIDE_PLAN_SENTINEL);
+
+      const exportRes = await client.callTool({
+        name: "export_html",
+        arguments: {},
+      });
+      const exported = parseResultJson<{ filename: string; html: string }>(
+        exportRes,
+      );
+      expect(exported.filename).toBe("quarterly-architecture-review.html");
+      expect(exported.html).toContain("<!doctype html>");
+      expect(exported.html).toContain(
+        `data:image/svg+xml;base64,${expectedSvgB64}`,
+      );
+      expect(exported.html).toContain("Welcome everyone to the review.");
+      expect(exported.html).not.toContain(DECK_PLAN_SENTINEL);
+      expect(exported.html).not.toContain(SECTION_PLAN_SENTINEL);
+      expect(exported.html).not.toContain(SLIDE_PLAN_SENTINEL);
+      expect(exported.html).toContain("ipab-standalone-shell");
+      expect(exported.html).toContain("ArrowRight");
 
       const metaRes = await client.callTool({
         name: "update_deck_meta",
@@ -142,9 +213,6 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
         },
       });
       expect(badUpsert.isError).toBe(true);
-      expect(
-        (badUpsert.content as { type: string; text: string }[])[0]!.text,
-      ).toContain("error");
 
       const reorderRes = await client.callTool({
         name: "reorder_slides",
@@ -161,252 +229,95 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
       });
       expect(deleteRes.isError).toBeFalsy();
 
-      const cpRes = await client.callTool({
-        name: "checkpoint_deck",
+      // Unified save creates immutable checkpoint
+      const saveRes = await client.callTool({
+        name: "save",
         arguments: {},
       });
-      expect(cpRes.isError).toBeFalsy();
-      expect(checkpoints).toHaveLength(1);
+      expect(saveRes.isError).toBeFalsy();
+      const savePayload = parseResultJson<{
+        status: string;
+        bundleCid: string;
+        revision: number;
+      }>(saveRes);
+      expect(savePayload.status).toBe("saved");
+      expect(savedCids).toEqual([savePayload.bundleCid]);
 
-      const finishRes = await client.callTool({
-        name: "finish_deck",
+      // Graceful close submits confirmedCid
+      const closeRes = await client.callTool({
+        name: "close",
         arguments: {},
       });
-      expect(finishRes.isError).toBeFalsy();
-      expect(submitted).toHaveLength(1);
+      expect(closeRes.isError).toBeFalsy();
+      expect(submitted).toEqual([savePayload.bundleCid]);
     } finally {
       await client.close();
       await server.close();
     }
   });
 
-  it("serves Web RPC handlers with streaming resource URLs, getDeckRevision, exportHtml, checkpoint, and finish", async () => {
-    const { storage, bundleCid, checkpoints, submitted } =
-      createMemoryStorage();
+  it("supports CAS save write-back and conflict detection on writable target URIs", async () => {
+    const { storage, bundleCid } = createMemoryStorage(createSampleFiles(), {
+      target: {
+        uri: "ipab://swarm/decks/review.deck",
+        writable: true,
+        remoteCid:
+          "bafybeiremoteconflict00000000000000000000000000000000000000",
+      },
+    });
     const session = await createOpenSession({
-      app: slidesApp,
+      editor: slidesEditor,
       bundleCid,
       storage,
     });
-
-    const web = slidesWeb(session);
-    expect(web.frontendRoot).toBe("resources/web");
-
-    const callCtx = {
-      signal: new AbortController().signal,
-      emit: () => {},
-    };
-
-    const rev = (await web.handlers.getDeckRevision.invoke(null, callCtx)) as {
-      revision: number;
-    };
-    expect(rev).toEqual({ revision: 0 });
-
-    const state = (await web.handlers.getDeckState.invoke(null, callCtx)) as {
-      title: string;
-      description?: string;
-      plan?: string;
-      revision: number;
-      sectionsHtml: string;
-      slides: {
-        id: string;
-        sectionId: string;
-        sectionTitle: string;
-        html?: string;
-        plan?: string;
-      }[];
-      sections: {
-        id: string;
-        title: string;
-        plan?: string;
-        slides: { id: string; globalIndex: number; plan?: string }[];
-      }[];
-      templates?: unknown;
-    };
-    expect(state.title).toBe("Quarterly Architecture Review");
-    expect(state.description).toBe("Q4 engineering overview");
-    expect(state.plan).toContain(DECK_PLAN_SENTINEL);
-    expect(state.revision).toBe(0);
-    expect(state.slides).toHaveLength(2);
-    expect(state.slides[0]?.sectionId).toBe("sec-intro");
-    expect(state.slides[0]?.sectionTitle).toBe("Introduction");
-    expect(state.slides[0]?.html).toBeUndefined();
-    expect(state.slides[0]?.plan).toBeUndefined();
-    expect(state.sections).toHaveLength(2);
-    expect(state.sections[0]?.slides.map((s) => s.globalIndex)).toEqual([0, 1]);
-    expect(state.sections[1]?.slides).toEqual([]);
-    expect(state.templates).toBeUndefined();
-    const expectedSvgB64 = Buffer.from(SAMPLE_SVG, "utf8").toString("base64");
-    expect(state.sectionsHtml).toContain(
-      "/resources/bundle/assets/logo.svg?rev=0",
-    );
-    expect(state.sectionsHtml).not.toContain("data:image/svg+xml;base64,");
-    expect(state.sectionsHtml).not.toContain(DECK_PLAN_SENTINEL);
-    expect(state.sectionsHtml).not.toContain(SECTION_PLAN_SENTINEL);
-    expect(state.sectionsHtml).not.toContain(SLIDE_PLAN_SENTINEL);
-
-    // readResource streams bundle assets and rejects missing/unsafe paths
-    const streamedSvg = await web.readResource("bundle/assets/logo.svg", {
-      signal: callCtx.signal,
-    });
-    expect(streamedSvg?.contentType).toBe("image/svg+xml");
-    expect(
-      await web.readResource("bundle/assets/missing.png", {
-        signal: callCtx.signal,
-      }),
-    ).toBeNull();
-    expect(
-      await web.readResource("bundle/../secret.txt", {
-        signal: callCtx.signal,
-      }),
-    ).toBeNull();
-    expect(
-      await web.readResource("unknown/path", { signal: callCtx.signal }),
-    ).toBeNull();
-
-    // readAsset validates missing/unsafe paths
-    const asset = (await web.handlers.readAsset.invoke(
-      { path: "./assets/logo.svg" },
-      callCtx,
-    )) as { path: string; mimeType: string; base64: string; dataUri: string };
-    expect(asset.path).toBe("assets/logo.svg");
-    expect(asset.mimeType).toBe("image/svg+xml");
-    expect(asset.base64).toBe(expectedSvgB64);
-
-    await expect(
-      web.handlers.readAsset.invoke({ path: "assets/missing.png" }, callCtx),
-    ).rejects.toThrow(/not found/i);
-
-    await expect(
-      web.handlers.readAsset.invoke({ path: "../secret.txt" }, callCtx),
-    ).rejects.toThrow(/Unsafe asset path/i);
-
-    // exportHtml produces self-contained standalone HTML without authoring plan notes
-    const exported = (await web.handlers.exportHtml.invoke(null, callCtx)) as {
-      filename: string;
-      html: string;
-    };
-    expect(exported.filename).toBe("quarterly-architecture-review.html");
-    expect(exported.html).toContain("<!doctype html>");
-    expect(exported.html).toContain(
-      `data:image/svg+xml;base64,${expectedSvgB64}`,
-    );
-    expect(exported.html).toContain("Welcome everyone to the review.");
-    expect(exported.html).not.toContain(DECK_PLAN_SENTINEL);
-    expect(exported.html).not.toContain(SECTION_PLAN_SENTINEL);
-    expect(exported.html).not.toContain(SLIDE_PLAN_SENTINEL);
-    expect(exported.html).toContain("ipab-standalone-shell");
-    expect(exported.html).toContain("ArrowRight");
-
-    // checkpoint
-    const cp = (await web.handlers.checkpoint.invoke(null, callCtx)) as {
-      bundleCid: string;
-      revision: number;
-    };
-    expect(cp.bundleCid).toBeTruthy();
-    expect(checkpoints).toHaveLength(1);
-
-    // finish
-    const fin = (await web.handlers.finish.invoke(null, callCtx)) as {
-      bundleCid: string;
-      revision: number;
-    };
-    expect(fin.bundleCid).toBeTruthy();
-    expect(submitted).toHaveLength(1);
+    await session.apply("update_deck_meta", { title: "Conflict Deck" });
+    const conflict = await session.save();
+    expect(conflict.status).toBe("conflict");
+    if (conflict.status === "conflict") {
+      expect(conflict.uri).toBe("ipab://swarm/decks/review.deck");
+      expect(conflict.remoteCid).toContain("bafybeiremoteconflict");
+    }
+    await session.close();
   });
 
-  it("handles non-finished status, empty slug, and render cache errors", async () => {
-    const fakeSession = {
-      model: {},
-      bundle: { files: [] },
-      revision: 0,
-      invoke: () => {
-        // eslint-disable-next-line @typescript-eslint/only-throw-error
-        throw "string-failure";
-      },
-      checkpoint: () => Promise.resolve({ bundleCid: "cid", revision: 0 }),
-      finish: () => Promise.resolve({ status: "cancelled" as const }),
-    };
-    const web = slidesWeb(fakeSession as never);
-    await expect(
-      web.handlers.finish.invoke(null, {
-        signal: new AbortController().signal,
-        emit: () => {},
-      }),
-    ).rejects.toThrow(/cancelled/i);
-
-    // Non-Error rejection in MCP tool
-    const server = slidesMcp(fakeSession as never);
-    const client = new Client({ name: "err-client", version: "0.0.0" });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-    try {
-      const res = await client.callTool({ name: "read_deck", arguments: {} });
-      expect(res.isError).toBe(true);
-      expect(
-        (res.content as { type: string; text: string }[])[0]!.text,
-      ).toContain("Slides tool execution failed");
-    } finally {
-      await client.close();
-      await server.close();
-    }
-
+  it("handles empty slug, outline-only (0-slide) deck, and render cache errors", async () => {
     // Punctuation-only title + no description + no reveal width/height
     const { storage, bundleCid } = createMemoryStorage();
     const session = await createOpenSession({
-      app: slidesApp,
+      editor: slidesEditor,
       bundleCid,
       storage,
     });
-    await session.invoke("updateDeckMeta", {
+    await session.apply("update_deck_meta", {
       title: "!!!",
       description: null,
       reveal: null,
     });
-    const web2 = slidesWeb(session);
-    const callCtx = {
-      signal: new AbortController().signal,
-      emit: () => {},
-    };
-    const state = (await web2.handlers.getDeckState.invoke(null, callCtx)) as {
-      description?: string;
-    };
-    expect(state.description).toBeUndefined();
-    const exported = (await web2.handlers.exportHtml.invoke(null, callCtx)) as {
-      filename: string;
-      html: string;
-    };
+    const exported = parseResultJson<{ filename: string; html: string }>(
+      await session.query("export_html", {}),
+    );
     expect(exported.filename).toBe("slides-deck.html");
     expect(exported.html).toContain("1280px");
     await session.close();
 
-    // Outline-only (0-slide) deck works cleanly in getDeckState and exportHtml
+    // Outline-only (0-slide) deck works cleanly in render_deck and export_html
     const outlineStore = createMemoryStorage(
       createSampleFiles(createOutlineOnlyDeck()),
     );
     const outlineSession = await createOpenSession({
-      app: slidesApp,
+      editor: slidesEditor,
       bundleCid: outlineStore.bundleCid,
       storage: outlineStore.storage,
     });
-    const outlineWeb = slidesWeb(outlineSession);
-    const outlineState = (await outlineWeb.handlers.getDeckState.invoke(
-      null,
-      callCtx,
-    )) as {
-      plan?: string;
+    const outlineRendered = parseResultJson<{
       sectionsHtml: string;
       slides: unknown[];
-      sections: { id: string; slides: unknown[] }[];
-    };
-    expect(outlineState.plan).toBe(DECK_PLAN_SENTINEL);
-    expect(outlineState.sectionsHtml).toBe("");
-    expect(outlineState.slides).toEqual([]);
-    expect(outlineState.sections).toHaveLength(2);
-    const outlineExport = (await outlineWeb.handlers.exportHtml.invoke(
-      null,
-      callCtx,
-    )) as { html: string };
+    }>(await outlineSession.query("render_deck", {}));
+    expect(outlineRendered.sectionsHtml).toBe("");
+    expect(outlineRendered.slides).toEqual([]);
+    const outlineExport = parseResultJson<{ html: string }>(
+      await outlineSession.query("export_html", {}),
+    );
     expect(outlineExport.html).not.toContain(DECK_PLAN_SENTINEL);
     expect(outlineExport.html).not.toContain(SECTION_PLAN_SENTINEL);
     await outlineSession.close();
@@ -419,15 +330,13 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
     ).rejects.toThrow();
   });
 
-  it("handles large decks (> 120 KiB inline) over real @ipab/web-app-sdk RPC and streaming /resources/*", async () => {
+  it("handles large decks (> 120 KiB inline) over MCP render_deck and export_html", async () => {
     const encode = (text: string) => new TextEncoder().encode(text);
     const baseFiles = createSampleFiles();
     const files: Record<string, Uint8Array> = { ...baseFiles };
-    const largeSvgs: string[] = [];
     for (let i = 1; i <= 12; i += 1) {
       const padded = String(i).padStart(2, "0");
       const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 400"><!-- ${"d".repeat(3200)} --><text x="10" y="20">Diagram ${padded}</text></svg>`;
-      largeSvgs.push(svg);
       files[`assets/diagram-${padded}.svg`] = encode(svg);
     }
     const largeBinarySvg = `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${"z".repeat(80_000)} --></svg>`;
@@ -481,134 +390,53 @@ describe("MCP and Web interfaces", { tags: ["unit"] }, () => {
 
     const { storage, bundleCid } = createMemoryStorage(files);
     const session = await createOpenSession({
-      app: slidesApp,
+      editor: slidesEditor,
       bundleCid,
       storage,
     });
-    const web = slidesWeb(session);
-    const controller = new AbortController();
-    let appUrl = "";
-    const serverTask = runWebApp({
-      context: {
-        appCid: "app-cid",
-        readFile: () =>
-          Promise.resolve(
-            new ReadableStream<Uint8Array>({
-              start(s) {
-                s.enqueue(new TextEncoder().encode("<html></html>"));
-                s.close();
-              },
-            }),
-          ),
-      },
-      frontendRoot: web.frontendRoot,
-      handlers: web.handlers,
-      readResource: web.readResource,
-      openBrowser: false,
-      handleSignals: false,
-      signal: controller.signal,
-      onDiagnostic: () => {},
-      onListening(url) {
-        appUrl = url;
-      },
+    const server = createEditorMcpServer(slidesEditor, session, {
+      readAppAsset: mockReadAppAsset,
     });
+    const client = new Client({ name: "large-deck-client", version: "0.0.0" });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
 
     try {
-      await new Promise<void>((resolve, reject) => {
-        const started = Date.now();
-        const check = () => {
-          if (appUrl) resolve();
-          else if (Date.now() - started > 5000)
-            reject(new Error("Web app failed to start"));
-          else setTimeout(check, 10);
-        };
-        check();
+      const renderRes = await client.callTool({
+        name: "render_deck",
+        arguments: { revision: 0 },
       });
-
-      const hostHtml = await (await fetch(appUrl)).text();
-      const secret = hostHtml.match(/nonce="([^"]+)"/)![1]!;
-      const origin = new URL(appUrl).origin;
-      const post = async (endpoint: string, body: unknown) => {
-        const res = await fetch(new URL(endpoint, appUrl), {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Origin: origin,
-            "X-IPAB-Web": secret,
-          },
-          body: JSON.stringify(body),
-        });
-        return (await res.json()) as Record<string, unknown>;
-      };
-
-      const sessionId = (await post("/session", {})).session as string;
-
-      // 1. getDeckState succeeds well below limit and uses streaming resource URLs
-      const stateReply = await post("/call", {
-        session: sessionId,
-        id: "c1",
-        method: "getDeckState",
-        input: null,
-      });
-      expect(stateReply.type).toBe("result");
-      const deckState = stateReply.value as {
+      expect(renderRes.isError).toBeFalsy();
+      const rendered = parseResultJson<{
         slides: unknown[];
         sectionsHtml: string;
-      };
-      expect(deckState.slides).toHaveLength(25);
-      expect(deckState.sectionsHtml).toContain(
-        "/resources/bundle/assets/diagram-01.svg?rev=0",
-      );
-      expect(deckState.sectionsHtml).not.toContain(
-        "data:image/svg+xml;base64,",
+      }>(renderRes);
+      expect(rendered.slides).toHaveLength(25);
+      expect(rendered.sectionsHtml).toContain("data:image/svg+xml;base64,");
+      expect(rendered.sectionsHtml).toContain(
+        "Slide 12: Architecture Deep Dive",
       );
 
-      // 2. Streaming bundle asset works via /resources/bundle/*
-      const assetRes = await fetch(
-        new URL("resources/bundle/assets/diagram-01.svg?rev=0", appUrl),
+      const exportRes = await client.callTool({
+        name: "export_html",
+        arguments: {},
+      });
+      expect(exportRes.isError).toBeFalsy();
+      const exported = parseResultJson<{ filename: string; html: string }>(
+        exportRes,
       );
-      expect(assetRes.status).toBe(200);
-      expect(assetRes.headers.get("content-type")).toBe("image/svg+xml");
-      expect(await assetRes.text()).toBe(largeSvgs[0]);
-
-      // 3. Streaming standalone HTML export works via /resources/export.html
-      const exportRes = await fetch(new URL("resources/export.html", appUrl));
-      expect(exportRes.status).toBe(200);
-      expect(exportRes.headers.get("content-disposition")).toBe(
-        'attachment; filename="large-silvermoon-sharing-deck.html"',
-      );
-      const exportHtmlText = await exportRes.text();
-      expect(Buffer.byteLength(exportHtmlText, "utf8")).toBeGreaterThan(
+      expect(exported.filename).toBe("large-silvermoon-sharing-deck.html");
+      expect(Buffer.byteLength(exported.html, "utf8")).toBeGreaterThan(
         64 * 1024,
       );
-      expect(exportHtmlText).toContain("data:image/svg+xml;base64,");
-      expect(exportHtmlText).toContain("Slide 12: Architecture Deep Dive");
-
-      // 4. Backwards-compatible exportHtml and readAsset (> 64 KiB) RPCs also succeed
-      const rpcExport = await post("/call", {
-        session: sessionId,
-        id: "c2",
-        method: "exportHtml",
-        input: null,
-      });
-      expect(rpcExport.type).toBe("result");
-      expect((rpcExport.value as { html: string }).html.length).toBeGreaterThan(
-        64 * 1024,
-      );
-
-      const rpcAsset = await post("/call", {
-        session: sessionId,
-        id: "c3",
-        method: "readAsset",
-        input: { path: "assets/huge.svg" },
-      });
-      expect(rpcAsset.type).toBe("result");
-      expect(
-        (rpcAsset.value as { base64: string }).base64.length,
-      ).toBeGreaterThan(64 * 1024);
+      expect(exported.html).toContain("data:image/svg+xml;base64,");
     } finally {
-      controller.abort();
-      await serverTask.catch(() => {});
+      await client.close();
+      await server.close();
       await session.close();
     }
   });

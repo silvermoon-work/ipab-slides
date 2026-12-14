@@ -1,11 +1,11 @@
-import { runOpenApp } from "@ipab/open-sdk";
-import type * as OpenSdk from "@ipab/open-sdk";
+import { runEditor } from "@ipab/open-sdk/editor";
+import type * as OpenSdkEditor from "@ipab/open-sdk/editor";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { slidesApp } from "../src/app.js";
+import { slidesEditor } from "../src/app.js";
 
-vi.mock("@ipab/open-sdk", async (original) => ({
-  ...(await original<typeof OpenSdk>()),
-  runOpenApp: vi.fn(),
+vi.mock("@ipab/open-sdk/editor", async (original) => ({
+  ...(await original<typeof OpenSdkEditor>()),
+  runEditor: vi.fn(),
 }));
 
 afterEach(() => {
@@ -16,28 +16,27 @@ afterEach(() => {
 });
 
 describe("Slides App entrypoint", { tags: ["unit"] }, () => {
-  it("passes slidesApp and ipab context to runOpenApp", async () => {
-    const context = { appCid: "bafy-app" };
-    vi.stubGlobal("ipab", context);
-    vi.mocked(runOpenApp).mockResolvedValue({
-      closed: Promise.resolve(),
-    } as never);
+  it("passes slidesEditor to runEditor", async () => {
+    vi.mocked(runEditor).mockResolvedValue({
+      status: "closed",
+      bundleCid: "bafy-out",
+      revision: 0,
+    });
 
     await import("../src/main.js");
 
-    expect(runOpenApp).toHaveBeenCalledWith({
-      context,
-      app: slidesApp,
+    expect(runEditor).toHaveBeenCalledWith({
+      editor: slidesEditor,
     });
-    expect(slidesApp.editors[0].web).toBeTypeOf("function");
-    expect(slidesApp.editors[0].mcp).toBeTypeOf("function");
+    expect(slidesEditor.views).toHaveLength(1);
+    expect(slidesEditor.views?.[0]?.entry).toBe("resources/web/index.html");
+    expect(slidesEditor.views?.[0]?.assetRoot).toBe("resources/web");
   });
 
   it.each([new Error("slides startup failed"), "non-error failure"])(
     "reports startup failures on stderr (%j)",
     async (failure) => {
-      vi.stubGlobal("ipab", { appCid: "bafy-app" });
-      vi.mocked(runOpenApp).mockRejectedValue(failure);
+      vi.mocked(runEditor).mockRejectedValue(failure);
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
       await import("../src/main.js");

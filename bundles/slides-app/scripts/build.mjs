@@ -24,12 +24,14 @@ try {
     format: "esm",
     target: "node22.20",
   });
-  const { slidesApp, supportedTypes } = await import(
+  const { slidesEditor, supportedTypes } = await import(
     pathToFileURL(definition).href
   );
   await prepareApp(root, {
     replace: true,
-    supportedTypes: (await supportedTypes(slidesApp)).map((item) => item.type),
+    supportedTypes: (await supportedTypes(slidesEditor)).map(
+      (item) => item.type,
+    ),
   });
   const result = spawnSync(
     process.execPath,
@@ -37,6 +39,7 @@ try {
       cli,
       "--state-dir",
       join(work, "state"),
+      "bundle",
       "build",
       join(root, "dist", "prepared-app"),
       "--output",

@@ -1,4 +1,4 @@
-import { defineModel } from "@ipab/open-sdk";
+import type { SchemaParser } from "@ipab/open-sdk/editor";
 import {
   flattenDeckSlides,
   parseSlideDeck,
@@ -23,8 +23,9 @@ export interface MountedTemplateEntry {
 }
 
 export interface SlidesWorkingModel {
-  deck: SlideDeckDocument;
+  readonly deck: SlideDeckDocument;
   readonly templates: Readonly<Record<string, MountedTemplateEntry>>;
+  readonly assets: Readonly<Record<string, string>>;
 }
 
 export interface TemplateSummary {
@@ -159,6 +160,13 @@ export const renderDeckOutputSchema = z
     templateStyles: z.array(templateStyleSchema).readonly(),
     sectionsHtml: z.string(),
     slides: z.array(renderedSlideSchema).readonly(),
+  })
+  .strict();
+
+export const exportHtmlOutputSchema = z
+  .object({
+    filename: z.string().min(1),
+    html: z.string().min(1),
   })
   .strict();
 
@@ -346,7 +354,7 @@ function parseMountedTemplateEntry(
   };
 }
 
-export const slidesModel = defineModel<SlidesWorkingModel>({
+export const slidesModel: SchemaParser<SlidesWorkingModel> = {
   parse(value: unknown): SlidesWorkingModel {
     if (!value || typeof value !== "object" || Array.isArray(value)) {
       throw new Error("Slides working model must be an object");
@@ -366,10 +374,28 @@ export const slidesModel = defineModel<SlidesWorkingModel>({
     )) {
       templates[alias] = parseMountedTemplateEntry(alias, entry);
     }
+    const assets: Record<string, string> = {};
+    if (record.assets !== undefined) {
+      if (
+        !record.assets ||
+        typeof record.assets !== "object" ||
+        Array.isArray(record.assets)
+      ) {
+        throw new Error("Slides working model assets must be an object");
+      }
+      for (const [assetPath, dataUri] of Object.entries(
+        record.assets as Record<string, unknown>,
+      )) {
+        if (typeof dataUri !== "string") {
+          throw new Error(`Slides asset "${assetPath}" must be a string`);
+        }
+        assets[assetPath] = dataUri;
+      }
+    }
     validateDeckSlides(deck, templates);
-    return { deck, templates };
+    return { deck, templates, assets };
   },
-});
+};
 
 export async function readBoundedBytes(
   stream: ReadableStream<Uint8Array>,

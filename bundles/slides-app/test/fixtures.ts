@@ -1,5 +1,10 @@
 import { encodeSchema } from "@ipab/bundle/data";
-import type { OpenBundleReader, OpenStorage } from "@ipab/open-sdk";
+import type {
+  OpenBundleReader,
+  OpenStorage,
+  OpenTargetHostSaveResult,
+  OpenTargetInfo,
+} from "@ipab/open-sdk/editor";
 import {
   SLIDE_DECK_PROTOCOL_VERSION,
   slideDeckType,
@@ -259,13 +264,17 @@ export async function createMemoryBundle(
 
 export function createMemoryStorage(
   initialFiles: Record<string, Uint8Array> = createSampleFiles(),
+  options: {
+    readonly target?: {
+      readonly uri: string;
+      readonly writable: boolean;
+      readonly remoteCid?: string | null;
+    };
+  } = {},
 ): {
   readonly storage: OpenStorage;
   readonly bundleCid: string;
-  readonly checkpoints: {
-    readonly bundleCid: string;
-    readonly revision: number;
-  }[];
+  readonly savedCids: string[];
   readonly submitted: string[];
   readonly savedFiles: Map<string, Record<string, Uint8Array>>;
 } {
@@ -273,12 +282,13 @@ export function createMemoryStorage(
   const bundles = new Map<string, Record<string, Uint8Array>>([
     [baseCid, { ...initialFiles }],
   ]);
-  const checkpoints: {
-    readonly bundleCid: string;
-    readonly revision: number;
-  }[] = [];
+  const savedCids: string[] = [];
   const submitted: string[] = [];
   let counter = 0;
+  let currentRemoteCid: string | null =
+    options.target?.remoteCid !== undefined
+      ? options.target.remoteCid
+      : baseCid;
 
   const storage: OpenStorage = {
     async open(bundleCid) {
@@ -292,22 +302,52 @@ export function createMemoryStorage(
       counter += 1;
       const nextCid = `bafybeisaved${String(counter).padStart(48, "a")}`;
       bundles.set(nextCid, { ...parent, ...files });
+      savedCids.push(nextCid);
       return Promise.resolve(nextCid);
-    },
-    checkpoint(bundleCid, { revision }) {
-      checkpoints.push({ bundleCid, revision });
-      return Promise.resolve();
     },
     submit(bundleCid) {
       submitted.push(bundleCid);
       return Promise.resolve();
     },
+    ...(options.target
+      ? {
+          getOpenTarget(): Promise<OpenTargetInfo | null> {
+            return Promise.resolve({
+              uri: options.target!.uri,
+              writable: options.target!.writable,
+              baseCid,
+            });
+          },
+          saveOpenTarget({
+            cid,
+            expectCid,
+          }): Promise<OpenTargetHostSaveResult> {
+            if (currentRemoteCid !== expectCid) {
+              return Promise.resolve({
+                status: "conflict",
+                uri: options.target!.uri,
+                baseCid: expectCid,
+                localCid: cid,
+                remoteCid: currentRemoteCid,
+              });
+            }
+            const previousCid = currentRemoteCid;
+            currentRemoteCid = cid;
+            return Promise.resolve({
+              status: "saved",
+              uri: options.target!.uri,
+              cid,
+              previousCid,
+            });
+          },
+        }
+      : {}),
   };
 
   return {
     storage,
     bundleCid: baseCid,
-    checkpoints,
+    savedCids,
     submitted,
     savedFiles: bundles,
   };

@@ -15,6 +15,7 @@ import {
   defineWebAppMethod,
   runWebApp,
   type RunWebAppOptions,
+  type WebAppContext,
 } from "@ipab/web-app-sdk";
 import {
   IDENTIFIER_PREFIX,
@@ -188,6 +189,29 @@ function escapeInlineJson(source: string): string {
     .replaceAll("&", "\\u0026");
 }
 
+function resolveViewerContext(
+  context: RunWebAppOptions["context"],
+): WebAppContext {
+  const resolved =
+    context ?? (globalThis as { ipab?: RunWebAppOptions["context"] }).ipab;
+  if (!resolved) {
+    throw new Error("IPAB app context is required to read bundle files");
+  }
+  if ("get" in resolved) {
+    return {
+      appCid: resolved.appCid,
+      async readFile(rootCid, path, options) {
+        const node = await resolved.get(rootCid, path, options);
+        if (node.type !== "file") {
+          throw new Error(`Expected file at "${path}", got ${node.type}`);
+        }
+        return node.content;
+      },
+    };
+  }
+  return resolved;
+}
+
 export async function loadSlideTemplateBundle(
   options: Pick<
     RunSlideTemplateViewerOptions,
@@ -201,8 +225,11 @@ export async function loadSlideTemplateBundle(
   const expectedSchema = await encodeSchema(slideTemplateType);
   const readFile = options.folder
     ? await createFolderReader(options.folder, signal)
-    : (path: string) =>
-        options.context.readFile(options.contentCid!, path, { signal });
+    : (() => {
+        const ctx = resolveViewerContext(options.context);
+        return (path: string) =>
+          ctx.readFile(options.contentCid!, path, { signal });
+      })();
 
   const bundleManifest = parseBundleManifest(
     await readStreamBytes(await readFile(".bundle.yaml"), signal),
@@ -285,15 +312,18 @@ export async function runSlideTemplateViewer(
     }),
   };
 
+  const frontendContext = resolveViewerContext(options.context);
+
   try {
     await runWebApp({
       ...options,
+      context: frontendContext,
       frontendRoot,
       handlers,
       async renderFrontend({ signal: requestSignal }) {
         const indexBytes = await readStreamBytes(
-          await options.context.readFile(
-            options.context.appCid,
+          await frontendContext.readFile(
+            frontendContext.appCid,
             `${frontendRoot}/index.html`,
             { signal: requestSignal },
           ),

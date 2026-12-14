@@ -1,7 +1,14 @@
-import { connectWebApp } from "@ipab/web-app-sdk/browser";
+import {
+  bootEditorView,
+  type CallToolResult,
+  type EditorViewRuntime,
+  type OpenSaveResult,
+  type OpenSessionViewState,
+} from "@ipab/open-sdk/editor/view";
 import Reveal, { type RevealApi, type RevealConfig } from "reveal.js";
 import Notes from "reveal.js/plugin/notes";
 import "reveal.js/reveal.css";
+import type { SlidesWorkingModel } from "../model.js";
 import "./style.css";
 
 export interface FrontendRevealConfig {
@@ -35,6 +42,8 @@ export interface FrontendDeckState {
   readonly description?: string;
   readonly plan?: string;
   readonly revision: number;
+  readonly dirty: boolean;
+  readonly readOnly: boolean;
   readonly reveal: FrontendRevealConfig;
   readonly themeCss: string;
   readonly templateStyles: readonly {
@@ -52,24 +61,58 @@ export interface FrontendDeckState {
   readonly sections: readonly FrontendOutlineSection[];
 }
 
-export interface FrontendWebConnection {
-  request(method: string, input: unknown): Promise<unknown>;
-  download?(resourcePath: string): void;
-  close(): void;
-}
+export type SlidesEditorRuntime = Pick<
+  EditorViewRuntime<SlidesWorkingModel>,
+  "current" | "subscribe" | "query" | "save" | "close"
+>;
 
 export interface MountSlidesOptions {
-  readonly connect?: () => Promise<FrontendWebConnection>;
+  readonly runtime: SlidesEditorRuntime;
   readonly createReveal?: (element: HTMLElement) => RevealApi;
-  readonly pollIntervalMs?: number;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function parseDeckState(value: unknown): FrontendDeckState {
-  if (!isObject(value)) throw new Error("Invalid deck state response");
+function extractToolPayload(result: CallToolResult): unknown {
+  if (result.isError) {
+    const first = result.content[0];
+    const message =
+      first && first.type === "text" && first.text.length > 0
+        ? first.text
+        : "Tool call failed";
+    throw new Error(message);
+  }
+  if (result.structuredContent !== undefined) {
+    return result.structuredContent;
+  }
+  const first = result.content[0];
+  if (first && first.type === "text") {
+    return JSON.parse(first.text) as unknown;
+  }
+  throw new Error("Empty tool result payload");
+}
+
+function parseRenderedDeck(value: unknown): {
+  readonly title: string;
+  readonly revision: number;
+  readonly reveal: FrontendRevealConfig;
+  readonly themeCss: string;
+  readonly templateStyles: readonly {
+    readonly templateId: string;
+    readonly css: string;
+  }[];
+  readonly sectionsHtml: string;
+  readonly slides: readonly {
+    readonly id: string;
+    readonly template: string;
+    readonly sectionId: string;
+    readonly sectionTitle: string;
+    readonly notes?: string;
+  }[];
+} {
+  if (!isObject(value)) throw new Error("Invalid render_deck response");
   if (
     typeof value.title !== "string" ||
     typeof value.revision !== "number" ||
@@ -77,33 +120,28 @@ function parseDeckState(value: unknown): FrontendDeckState {
     typeof value.sectionsHtml !== "string" ||
     !Array.isArray(value.templateStyles) ||
     !Array.isArray(value.slides) ||
-    !Array.isArray(value.sections) ||
     !isObject(value.reveal)
   ) {
-    throw new Error("Malformed deck state payload");
+    throw new Error("Malformed render_deck payload");
   }
-  return value as unknown as FrontendDeckState;
-}
-
-function parseDeckRevision(value: unknown): number {
-  if (!isObject(value) || typeof value.revision !== "number") {
-    throw new Error("Invalid deck revision response");
-  }
-  return value.revision;
-}
-
-function parseSavedSnapshot(value: unknown): {
-  readonly bundleCid: string;
-  readonly revision: number;
-} {
-  if (
-    !isObject(value) ||
-    typeof value.bundleCid !== "string" ||
-    typeof value.revision !== "number"
-  ) {
-    throw new Error("Invalid snapshot response");
-  }
-  return { bundleCid: value.bundleCid, revision: value.revision };
+  return value as unknown as {
+    readonly title: string;
+    readonly revision: number;
+    readonly reveal: FrontendRevealConfig;
+    readonly themeCss: string;
+    readonly templateStyles: readonly {
+      readonly templateId: string;
+      readonly css: string;
+    }[];
+    readonly sectionsHtml: string;
+    readonly slides: readonly {
+      readonly id: string;
+      readonly template: string;
+      readonly sectionId: string;
+      readonly sectionTitle: string;
+      readonly notes?: string;
+    }[];
+  };
 }
 
 function parseExportHtml(value: unknown): {
@@ -118,6 +156,73 @@ function parseExportHtml(value: unknown): {
     throw new Error("Invalid export HTML response");
   }
   return { filename: value.filename, html: value.html };
+}
+
+function buildFrontendDeckState(
+  sessionState: OpenSessionViewState<SlidesWorkingModel>,
+  rendered: ReturnType<typeof parseRenderedDeck>,
+): FrontendDeckState {
+  const { deck } = sessionState.model;
+  let globalIndex = 0;
+  const sections: FrontendOutlineSection[] = deck.sections.map((section) => ({
+    id: section.id,
+    title: section.title,
+    ...(section.description !== undefined
+      ? { description: section.description }
+      : {}),
+    ...(section.plan !== undefined ? { plan: section.plan } : {}),
+    slides: section.slides.map((slide) => {
+      const current = globalIndex;
+      globalIndex += 1;
+      return {
+        id: slide.id,
+        template: slide.template,
+        ...(slide.plan !== undefined ? { plan: slide.plan } : {}),
+        globalIndex: current,
+      };
+    }),
+  }));
+
+  return {
+    title: rendered.title,
+    ...(deck.description !== undefined
+      ? { description: deck.description }
+      : {}),
+    ...(deck.plan !== undefined ? { plan: deck.plan } : {}),
+    revision: sessionState.meta.revision,
+    dirty: sessionState.meta.dirty,
+    readOnly: sessionState.meta.readOnly,
+    reveal: rendered.reveal,
+    themeCss: rendered.themeCss,
+    templateStyles: rendered.templateStyles,
+    sectionsHtml: rendered.sectionsHtml,
+    slides: rendered.slides,
+    sections,
+  };
+}
+
+function formatSaveStatus(result: OpenSaveResult): {
+  readonly message: string;
+  readonly persist: boolean;
+} {
+  if (result.status === "saved") {
+    return {
+      message: result.uri
+        ? `Saved to ${result.uri} (rev ${result.revision}): ${result.bundleCid}`
+        : `Checkpoint saved (rev ${result.revision}): ${result.bundleCid}`,
+      persist: false,
+    };
+  }
+  if (result.status === "unchanged") {
+    return {
+      message: `No changes to save (rev ${result.revision}): ${result.bundleCid}`,
+      persist: false,
+    };
+  }
+  return {
+    message: `Save conflict on ${result.uri} (remote: ${result.remoteCid ?? "none"})`,
+    persist: true,
+  };
 }
 
 function upsertStyleElement(document: Document, id: string, css: string): void {
@@ -294,7 +399,7 @@ function renderPlanPanelContent(
 export async function mountSlidesApp(
   document: Document,
   window: Window,
-  options: MountSlidesOptions = {},
+  options: MountSlidesOptions,
 ): Promise<{ destroy(): void }> {
   const hud = document.getElementById("slides-hud");
   const titleEl = document.getElementById("hud-title");
@@ -320,9 +425,15 @@ export async function mountSlidesApp(
   const btnAuthorView = document.getElementById(
     "btn-author-view",
   ) as HTMLButtonElement | null;
-  const btnExport = document.getElementById("btn-export");
-  const btnCheckpoint = document.getElementById("btn-checkpoint");
-  const btnFinish = document.getElementById("btn-finish");
+  const btnExport = document.getElementById(
+    "btn-export",
+  ) as HTMLButtonElement | null;
+  const btnSave = document.getElementById(
+    "btn-save",
+  ) as HTMLButtonElement | null;
+  const btnClose = document.getElementById(
+    "btn-close",
+  ) as HTMLButtonElement | null;
   const btnToggleHud = document.getElementById("btn-toggle-hud");
   const btnShowHud = document.getElementById("btn-show-hud");
 
@@ -348,15 +459,15 @@ export async function mountSlidesApp(
     !btnOverview ||
     !btnAuthorView ||
     !btnExport ||
-    !btnCheckpoint ||
-    !btnFinish ||
+    !btnSave ||
+    !btnClose ||
     !btnToggleHud ||
     !btnShowHud
   ) {
     throw new Error("Slides HUD elements are missing from index.html");
   }
 
-  const connection = await (options.connect ?? (() => connectWebApp()))();
+  const { runtime } = options;
 
   let currentState: FrontendDeckState;
   let currentRevision = -1;
@@ -380,15 +491,20 @@ export async function mountSlidesApp(
     }
   };
 
-  let initialState: FrontendDeckState;
-  try {
-    initialState = parseDeckState(
-      await connection.request("getDeckState", null),
+  async function fetchDeckState(
+    sessionState: OpenSessionViewState<SlidesWorkingModel>,
+  ): Promise<FrontendDeckState> {
+    const rendered = parseRenderedDeck(
+      extractToolPayload(
+        await runtime.query("render_deck", {
+          revision: sessionState.meta.revision,
+        }),
+      ),
     );
-  } catch (error) {
-    connection.close();
-    throw error;
+    return buildFrontendDeckState(sessionState, rendered);
   }
+
+  const initialState = await fetchDeckState(runtime.current);
 
   const reveal = options.createReveal
     ? options.createReveal(revealRoot)
@@ -446,7 +562,10 @@ export async function mountSlidesApp(
     titleEl.textContent = state.title;
     const count = state.slides.length;
     slideCountEl.textContent = `${count} ${count === 1 ? "slide" : "slides"}`;
-    revisionEl.textContent = `rev ${state.revision}`;
+    revisionEl.textContent = state.dirty
+      ? `rev ${state.revision} *`
+      : `rev ${state.revision}`;
+    btnSave.disabled = state.readOnly || stopped;
     upsertStyleElement(document, "ipab-theme-css", state.themeCss);
     const templateCss = state.templateStyles
       .map((item) => item.css)
@@ -584,13 +703,8 @@ export async function mountSlidesApp(
 
   btnExport.addEventListener("click", () => {
     void runAction(async () => {
-      if (typeof connection.download === "function") {
-        connection.download("/resources/export.html");
-        showStatus("Exporting HTML...");
-        return;
-      }
       const exported = parseExportHtml(
-        await connection.request("exportHtml", null),
+        extractToolPayload(await runtime.query("export_html", {})),
       );
       const blob = new Blob([exported.html], {
         type: "text/html;charset=utf-8",
@@ -610,68 +724,59 @@ export async function mountSlidesApp(
     });
   });
 
-  btnCheckpoint.addEventListener("click", () => {
+  btnSave.addEventListener("click", () => {
     void runAction(async () => {
-      const saved = parseSavedSnapshot(
-        await connection.request("checkpoint", null),
-      );
-      showStatus(
-        `Checkpoint saved (rev ${saved.revision}): ${saved.bundleCid}`,
-      );
+      const result = await runtime.save();
+      const { message, persist } = formatSaveStatus(result);
+      showStatus(message, persist);
     });
   });
 
-  btnFinish.addEventListener("click", () => {
+  btnClose.addEventListener("click", () => {
     void runAction(async () => {
-      const saved = parseSavedSnapshot(
-        await connection.request("finish", null),
-      );
-      showStatus(`Finished (rev ${saved.revision}): ${saved.bundleCid}`, true);
+      await runtime.close();
+      showStatus("Session closed", true);
       stopped = true;
-      window.clearInterval(pollTimer);
-      connection.close();
-      for (const button of [btnCheckpoint, btnFinish, btnExport]) {
-        (button as HTMLButtonElement).disabled = true;
+      unsubscribe();
+      for (const button of [btnSave, btnClose, btnExport]) {
+        button.disabled = true;
       }
     });
   });
 
   const isStopped = () => stopped;
 
-  const pollOnce = async () => {
-    if (busy || isStopped()) return;
+  const syncRemoteState = async (
+    nextSessionState: OpenSessionViewState<SlidesWorkingModel>,
+  ) => {
+    if (isStopped()) return;
     try {
-      const nextRevision = parseDeckRevision(
-        await connection.request("getDeckRevision", null),
-      );
-      if (isStopped() || nextRevision === currentRevision) return;
-      const next = parseDeckState(
-        await connection.request("getDeckState", null),
-      );
+      const next = await fetchDeckState(nextSessionState);
       if (isStopped()) return;
-      if (next.revision !== currentRevision) {
-        const prevCount = currentState.slides.length;
-        const prevIndex =
-          prevCount > 0
-            ? resolveActiveSlideIndex(reveal, prevCount, currentSlideIndex)
-            : 0;
-        const prevSlideId = currentSlideId;
+      const revisionChanged = next.revision !== currentRevision;
+      const prevCount = currentState.slides.length;
+      const prevIndex =
+        prevCount > 0
+          ? resolveActiveSlideIndex(reveal, prevCount, currentSlideIndex)
+          : 0;
+      const prevSlideId = currentSlideId;
 
-        let targetIndex = -1;
-        if (next.slides.length > 0) {
-          const matchedIndex =
-            prevSlideId !== undefined
-              ? next.slides.findIndex((slide) => slide.id === prevSlideId)
-              : -1;
-          targetIndex =
-            matchedIndex >= 0
-              ? matchedIndex
-              : prevCount === 0
-                ? 0
-                : Math.min(prevIndex, next.slides.length - 1);
-        }
+      let targetIndex = -1;
+      if (next.slides.length > 0) {
+        const matchedIndex =
+          prevSlideId !== undefined
+            ? next.slides.findIndex((slide) => slide.id === prevSlideId)
+            : -1;
+        targetIndex =
+          matchedIndex >= 0
+            ? matchedIndex
+            : prevCount === 0
+              ? 0
+              : Math.min(prevIndex, next.slides.length - 1);
+      }
 
-        applyDeckDom(next, targetIndex);
+      applyDeckDom(next, targetIndex);
+      if (revisionChanged) {
         reveal.configure(toRevealConfig(next.reveal));
         reveal.sync();
         if (next.slides.length > 0) {
@@ -682,19 +787,19 @@ export async function mountSlidesApp(
       }
     } catch (error) {
       if (!isStopped()) {
-        showStatus(error instanceof Error ? error.message : "Polling failed");
+        showStatus(error instanceof Error ? error.message : "Sync failed");
       }
     }
   };
 
-  const pollTimer = window.setInterval(() => {
-    void pollOnce();
-  }, options.pollIntervalMs ?? 2000);
+  const unsubscribe = runtime.subscribe((nextSessionState) => {
+    void syncRemoteState(nextSessionState);
+  });
 
   const destroy = () => {
     if (stopped) return;
     stopped = true;
-    window.clearInterval(pollTimer);
+    unsubscribe();
     if (statusTimer !== undefined) {
       clearTimeout(statusTimer);
       statusTimer = undefined;
@@ -707,7 +812,6 @@ export async function mountSlidesApp(
     } catch {
       // Ignore destroy errors during teardown.
     }
-    connection.close();
   };
 
   window.addEventListener("pagehide", destroy, { once: true });
@@ -717,11 +821,40 @@ export async function mountSlidesApp(
 
 /* v8 ignore start */
 if (document.getElementById("slides-hud")) {
-  void mountSlidesApp(document, window).catch((error: unknown) => {
+  void bootEditorView<SlidesWorkingModel, HTMLElement>({
+    appInfo: { name: "ipab-slides-app", version: "0.0.0" },
+    container: document.body,
+    mount(_container, runtime) {
+      let disposed = false;
+      let handle: { destroy(): void } | undefined;
+      void mountSlidesApp(document, window, { runtime })
+        .then((mounted) => {
+          if (disposed) {
+            mounted.destroy();
+            return;
+          }
+          handle = mounted;
+        })
+        .catch((error: unknown) => {
+          const status = document.getElementById("hud-status");
+          if (status) {
+            status.textContent =
+              error instanceof Error
+                ? error.message
+                : "Failed to start slides app";
+            status.hidden = false;
+          }
+        });
+      return () => {
+        disposed = true;
+        handle?.destroy();
+      };
+    },
+  }).catch((error: unknown) => {
     const status = document.getElementById("hud-status");
     if (status) {
       status.textContent =
-        error instanceof Error ? error.message : "Failed to start slides app";
+        error instanceof Error ? error.message : "Failed to boot slides view";
       status.hidden = false;
     }
   });

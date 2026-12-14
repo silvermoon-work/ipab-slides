@@ -1,6 +1,9 @@
-import { runSlideTemplateViewer } from "./runtime.js";
+import {
+  runSlideTemplateViewer,
+  type RunSlideTemplateViewerOptions,
+} from "./runtime.js";
 
-declare const ipab: Parameters<typeof runSlideTemplateViewer>[0]["context"];
+declare const ipab: RunSlideTemplateViewerOptions["context"];
 
 void (async () => {
   const args = process.argv.slice(2).filter((value) => value !== "--no-open");
@@ -12,7 +15,7 @@ void (async () => {
     );
   }
   await runSlideTemplateViewer({
-    context: ipab,
+    ...(ipab !== undefined ? { context: ipab } : {}),
     ...(folder ? { folder } : { source: args[0]! }),
     frontendRoot: "resources/web",
   });
