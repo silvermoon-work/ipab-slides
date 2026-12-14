@@ -4,3 +4,13 @@
 {"at":"2026-12-14T10:55:21.418Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
 {"at":"2026-12-14T10:55:21.419Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
 {"at":"2026-12-14T10:55:21.420Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-14T11:02:21.207Z","object":"requirements","revision":"3dedeeae2a41beeb7aab707e208776f0ea7ab579","type":"submit","upstream":null}
+{"at":"2026-12-14T11:02:21.208Z","authority":"delegate","object":"requirements","revision":"3dedeeae2a41beeb7aab707e208776f0ea7ab579","type":"accept","upstream":null}
+{"at":"2026-12-14T11:02:21.209Z","object":"research-scope","revision":"38a9a4cafc9c530a712ef02a5fa0fe44d16a3456","type":"submit","upstream":"3dedeeae2a41beeb7aab707e208776f0ea7ab579"}
+{"at":"2026-12-14T11:02:21.210Z","authority":"delegate","object":"research-scope","revision":"38a9a4cafc9c530a712ef02a5fa0fe44d16a3456","type":"accept","upstream":"3dedeeae2a41beeb7aab707e208776f0ea7ab579"}
+{"at":"2026-12-14T11:02:21.211Z","object":"technical-spec","revision":"42153d37831c0ccaef022edb0d9f63b690b349db","type":"submit","upstream":"38a9a4cafc9c530a712ef02a5fa0fe44d16a3456"}
+{"at":"2026-12-14T11:02:21.212Z","authority":"delegate","object":"technical-spec","revision":"42153d37831c0ccaef022edb0d9f63b690b349db","type":"accept","upstream":"38a9a4cafc9c530a712ef02a5fa0fe44d16a3456"}
+{"at":"2026-12-14T11:02:21.213Z","object":"test-scope","revision":"2a9231fb05d46a9dd844c0de5c48b9ab7e98d6f1","type":"submit","upstream":"42153d37831c0ccaef022edb0d9f63b690b349db"}
+{"at":"2026-12-14T11:02:21.214Z","authority":"delegate","object":"test-scope","revision":"2a9231fb05d46a9dd844c0de5c48b9ab7e98d6f1","type":"accept","upstream":"42153d37831c0ccaef022edb0d9f63b690b349db"}
+{"at":"2026-12-14T11:02:21.215Z","object":"test-spec","revision":"c8aaeca75ee75c5a6342da117bd555e39dda35ae","type":"submit","upstream":"2a9231fb05d46a9dd844c0de5c48b9ab7e98d6f1"}
+{"at":"2026-12-14T11:02:21.216Z","authority":"delegate","object":"test-spec","revision":"c8aaeca75ee75c5a6342da117bd555e39dda35ae","type":"accept","upstream":"2a9231fb05d46a9dd844c0de5c48b9ab7e98d6f1"}
