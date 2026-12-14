@@ -164,11 +164,11 @@ export function buildSlidesModelContext(
 
   const slideCountLabel = `${slideCount} ${slideCount === 1 ? "slide" : "slides"}`;
   const sectionCountLabel = `${sectionCount} ${sectionCount === 1 ? "section" : "sections"}`;
-  const prefix = `Slides app (${viewMode} view) — Deck "${state.title}" (rev ${state.revision}, ${slideCountLabel}, ${sectionCountLabel}).`;
+  const prefix = `Deck "${state.title}" (rev ${state.revision}, ${slideCountLabel}, ${sectionCountLabel}).`;
   const text =
     selection !== null
-      ? `${prefix} Selected slide ${selection.slideNumber}/${slideCount}: id="${selection.slideId}", template="${selection.template}", section="${selection.sectionTitle}" ("${selection.sectionId}").`
-      : `${prefix} No slide selected (empty deck).`;
+      ? `${selection.slideNumber}/${slideCount}: ${selection.slideId} (${viewMode}). ${prefix} Template="${selection.template}", section="${selection.sectionTitle}" ("${selection.sectionId}").`
+      : `Empty deck (${viewMode}). ${prefix} No slide selected.`;
 
   return {
     content: [{ type: "text", text }],
@@ -295,6 +295,8 @@ function upsertStyleElement(document: Document, id: string, css: string): void {
 function toRevealConfig(config: FrontendRevealConfig): RevealConfig {
   return {
     embedded: true,
+    // Live revisions replace paginated sections, not Reveal's scroll-view wrappers.
+    scrollActivationWidth: 0,
     hash: false,
     controls: config.controls ?? true,
     progress: config.progress ?? true,

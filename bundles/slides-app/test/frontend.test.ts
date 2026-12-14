@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import type { RevealApi } from "reveal.js";
+import Reveal, { type RevealApi } from "reveal.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   connectMcpAppView,
@@ -160,6 +160,178 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  describe("embedded rendering with real reveal.js", () => {
+    async function mountRealDeck(width: number, state = makeState(0)) {
+      const viewport = { width, height: width === 0 ? 0 : 720 };
+      const root = document.getElementById("reveal-root")!;
+      Object.defineProperties(root, {
+        offsetWidth: { get: () => (root.hidden ? 0 : viewport.width) },
+        offsetHeight: { get: () => (root.hidden ? 0 : viewport.height) },
+        scrollHeight: {
+          get: () =>
+            root.querySelectorAll(".scroll-page").length * viewport.height,
+        },
+      });
+      let serverState = state;
+      const scheduleModelContext = vi
+        .fn<(params: McpAppModelContextParams | null) => Promise<void>>()
+        .mockResolvedValue(undefined);
+      const reveal = new Reveal(root, {});
+      const mounting = mountSlidesApp(document, window, {
+        connect: () =>
+          Promise.resolve({
+            request: (method: string) =>
+              Promise.resolve(
+                method === "getDeckRevision"
+                  ? { revision: serverState.revision }
+                  : serverState,
+              ),
+            scheduleModelContext,
+            close: vi.fn(),
+          }),
+        createReveal: () => reveal,
+        pollIntervalMs: 500,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      const mounted = await mounting;
+      return {
+        reveal,
+        scheduleModelContext,
+        destroy: () => {
+          mounted.destroy();
+        },
+        resize(nextWidth: number) {
+          viewport.width = nextWidth;
+          viewport.height = nextWidth === 0 ? 0 : 720;
+          window.dispatchEvent(new Event("resize"));
+        },
+        async update(next: FrontendDeckState) {
+          serverState = next;
+          await vi.advanceTimersByTimeAsync(500);
+        },
+      };
+    }
+
+    function expectSelectedSlide(reveal: RevealApi, id: string) {
+      const selected = document.querySelector(
+        "#slides-container > section.present",
+      );
+      expect(selected?.getAttribute("data-slide-id")).toBe(id);
+      expect(reveal.getCurrentSlide()).toBe(selected);
+      expect(selected?.isConnected).toBe(true);
+      expect(document.querySelector(".scroll-page")).toBeNull();
+    }
+
+    it.each([360, 480, 1440])(
+      "keeps slides paginated, navigable and live at %ipx panel width",
+      async (width) => {
+        const app = await mountRealDeck(width);
+        try {
+          expectSelectedSlide(app.reveal, "s1");
+          app.reveal.next();
+          expectSelectedSlide(app.reveal, "s2");
+          expect(app.scheduleModelContext.mock.lastCall?.[0]).toMatchObject({
+            structuredContent: { selection: { slideId: "s2", slideIndex: 1 } },
+          });
+
+          document.getElementById("btn-author-view")!.click();
+          document
+            .querySelector<HTMLButtonElement>(".plan-slide-trigger")!
+            .click();
+          expectSelectedSlide(app.reveal, "s1");
+          expect(app.scheduleModelContext.mock.lastCall?.[0]).toMatchObject({
+            structuredContent: {
+              viewMode: "author",
+              selection: { slideId: "s1" },
+            },
+          });
+          document.getElementById("btn-author-view")!.click();
+
+          const next = makeState(1, "Updated in side panel");
+          await app.update({
+            ...next,
+            slides: [...next.slides].reverse(),
+            sectionsHtml: `<section data-slide-id="s2"><h2>Slide 2 updated</h2></section><section data-slide-id="s1"><h1>Updated in side panel</h1></section>`,
+          });
+          expectSelectedSlide(app.reveal, "s1");
+          expect(app.reveal.getIndices().h).toBe(1);
+          expect(app.reveal.getCurrentSlide().textContent).toBe(
+            "Updated in side panel",
+          );
+          expect(app.scheduleModelContext.mock.lastCall?.[0]).toMatchObject({
+            structuredContent: {
+              viewMode: "play",
+              deck: { revision: 1 },
+              selection: { slideId: "s1", slideIndex: 1 },
+            },
+          });
+        } finally {
+          app.destroy();
+        }
+      },
+    );
+
+    it.each([0, 960])(
+      "preserves real slide selection through narrow and hidden resizes from %ipx",
+      async (width) => {
+        const app = await mountRealDeck(width);
+        try {
+          expectSelectedSlide(app.reveal, "s1");
+          app.reveal.slide(1);
+          for (const nextWidth of [360, 960, 0, 400, 1440]) {
+            app.resize(nextWidth);
+            expectSelectedSlide(app.reveal, "s2");
+            if (nextWidth > 0) {
+              expect(Number.isFinite(app.reveal.getScale())).toBe(true);
+              expect(app.reveal.getScale()).toBeGreaterThan(0);
+            }
+          }
+          await app.update(makeState(1));
+          expectSelectedSlide(app.reveal, "s2");
+        } finally {
+          app.destroy();
+        }
+      },
+    );
+
+    it("keeps the live revision when a narrow panel widens", async () => {
+      const app = await mountRealDeck(360);
+      try {
+        await app.update(makeState(1, "Updated in side panel"));
+        expect(app.reveal.getCurrentSlide().isConnected).toBe(true);
+        expect(app.reveal.getCurrentSlide().textContent).toBe(
+          "Updated in side panel",
+        );
+        app.resize(960);
+        expectSelectedSlide(app.reveal, "s1");
+        expect(app.reveal.getCurrentSlide().textContent).toBe(
+          "Updated in side panel",
+        );
+      } finally {
+        app.destroy();
+      }
+    });
+
+    it("renders slides after an empty outline and returns to an empty deck in a narrow panel", async () => {
+      const app = await mountRealDeck(360, makeOutlineState(0, 2));
+      try {
+        expect(document.getElementById("reveal-root")?.hidden).toBe(true);
+        await app.update(makeState(1));
+        expectSelectedSlide(app.reveal, "s1");
+        app.reveal.next();
+        expectSelectedSlide(app.reveal, "s2");
+        await app.update(makeOutlineState(2, 2));
+        expect(document.getElementById("reveal-root")?.hidden).toBe(true);
+        expect(document.getElementById("empty-deck-view")?.hidden).toBe(false);
+        expect(app.scheduleModelContext.mock.lastCall?.[0]).toMatchObject({
+          structuredContent: { deck: { slideCount: 0 }, selection: null },
+        });
+      } finally {
+        app.destroy();
+      }
+    });
   });
 
   it("mounts reveal.js, handles HUD controls, exports HTML, polls revision updates, and finishes", async () => {
@@ -862,7 +1034,7 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
       expect(firstCall.content).toEqual([
         {
           type: "text",
-          text: 'Slides app (play view) — Deck "Demo Deck" (rev 1, 2 slides, 2 sections). Selected slide 1/2: id="s1", template="title-hero", section="Section 1" ("sec-1").',
+          text: '1/2: s1 (play). Deck "Demo Deck" (rev 1, 2 slides, 2 sections). Template="title-hero", section="Section 1" ("sec-1").',
         },
       ]);
       expect(firstCall.structuredContent).toEqual({
@@ -934,7 +1106,7 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
       expect(emptyCall.content).toEqual([
         {
           type: "text",
-          text: 'Slides app (play view) — Deck "Outline Deck" (rev 1, 0 slides, 2 sections). No slide selected (empty deck).',
+          text: 'Empty deck (play). Deck "Outline Deck" (rev 1, 0 slides, 2 sections). No slide selected.',
         },
       ]);
       expect(emptyCall.structuredContent).toEqual({
@@ -988,6 +1160,10 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
       expect(scheduleModelContext).toHaveBeenCalledTimes(1);
       expect(
         (scheduleModelContext.mock.calls[0]![0] as McpAppModelContextParams)
+          .content?.[0]?.text,
+      ).toMatch(/^2\/2: s2 \(play\)\./);
+      expect(
+        (scheduleModelContext.mock.calls[0]![0] as McpAppModelContextParams)
           .structuredContent,
       ).toMatchObject({
         viewMode: "play",
@@ -1004,6 +1180,10 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
       // 2. Enter Author View
       document.getElementById("btn-author-view")!.click();
       expect(scheduleModelContext).toHaveBeenCalledTimes(2);
+      expect(
+        (scheduleModelContext.mock.calls[1]![0] as McpAppModelContextParams)
+          .content?.[0]?.text,
+      ).toMatch(/^2\/2: s2 \(author\)\./);
       expect(
         (scheduleModelContext.mock.calls[1]![0] as McpAppModelContextParams)
           .structuredContent,
