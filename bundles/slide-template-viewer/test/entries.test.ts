@@ -4,6 +4,7 @@ import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   connectMcpAppView,
+  type McpAppModelContextParams,
   type McpAppViewClient,
 } from "@ipab/mcp-apps-sdk/view";
 import { runSlideTemplateViewer } from "../src/server/runtime.js";
@@ -245,4 +246,266 @@ describe("standard Viewer entry points", { tags: ["unit"] }, () => {
       );
     },
   );
+
+  test("syncs lightweight model context, isolates errors, clears before close/pagehide, and supports legacy stubs", async () => {
+    vi.resetModules();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+    const schema = {
+      type: "object",
+      additionalProperties: false,
+      required: ["title", "left", "right"],
+      properties: {
+        title: { type: "string", minLength: 1 },
+        left: { type: "string", minLength: 1 },
+        right: { type: "string", minLength: 1 },
+      },
+    };
+    const example = {
+      title: "Before vs After",
+      left: "Manual decks",
+      right: "Open HTML Slides",
+    };
+    const data: TemplateViewData = {
+      manifest: {
+        version: 1,
+        id: "two-column",
+        title: "Two Column Comparison",
+        description: "Side-by-side comparison",
+        whenToUse: "Compare two options",
+        runtime: { react: "^19.0.0" },
+        implementation: { entry: "template.mjs" },
+        schema,
+        example,
+      },
+      exampleHtml: '<div class="two-col"><h1>Before vs After</h1></div>',
+      templateCss: "",
+      entrySource: "export default () => () => null;",
+      lightThemeCss: ":root { --slide-bg: #fff; }\n",
+      darkThemeCss: ":root { --slide-bg: #000; }\n",
+      formattedSchema: JSON.stringify(schema, null, 2),
+      formattedExample: JSON.stringify(example, null, 2),
+    };
+    const ssrHtml = renderToString(createElement(TemplateViewer, data), {
+      identifierPrefix: IDENTIFIER_PREFIX,
+    });
+    const mountSsr = () => {
+      document.body.innerHTML = `<div id="ipab-viewer">${ssrHtml}</div><script id="ipab-viewer-state" type="application/json">${JSON.stringify(data)}</script>`;
+    };
+
+    // Suppress module top-level auto-hydration by leaving DOM empty during import
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const mod = await import("../src/web/main.js");
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Instance 1: full lifecycle + close() ordering
+    mountSsr();
+    const events: string[] = [];
+    const scheduleModelContext = vi
+      .fn<(params: McpAppModelContextParams | null) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    const lastScheduled = () => scheduleModelContext.mock.calls.at(-1)?.[0];
+    const updateModelContext = vi.fn().mockImplementation(() => {
+      events.push("clear");
+      return Promise.reject(new Error("Host teardown"));
+    });
+    const closeSpy = vi.fn().mockImplementation(() => {
+      events.push("close");
+    });
+    const callTool = vi.fn().mockResolvedValue({
+      structuredContent: {
+        ok: true,
+        html: '<div class="two-col"><h1>Custom</h1></div>',
+      },
+    });
+
+    const handle = await mod.hydrateTemplateViewer({
+      connect: () =>
+        Promise.resolve({
+          callTool,
+          close: closeSpy,
+          scheduleModelContext,
+          updateModelContext,
+        }),
+    });
+
+    await vi.waitFor(() => {
+      expect(scheduleModelContext).toHaveBeenCalledTimes(1);
+    });
+    expect(lastScheduled()).toEqual({
+      content: [
+        {
+          type: "text",
+          text: 'Slide Template Viewer — Template "Two Column Comparison" (id="two-column", v1). Preview: theme=light, payload=example, validation=valid.',
+        },
+      ],
+      structuredContent: {
+        app: "ipab-slide-template-viewer",
+        template: {
+          id: "two-column",
+          title: "Two Column Comparison",
+          version: 1,
+        },
+        preview: {
+          theme: "light",
+          payloadMode: "example",
+          validationStatus: "valid",
+          errorCount: 0,
+        },
+      },
+    });
+
+    // Switch to Dark theme
+    const themeButtons = document.querySelectorAll<HTMLButtonElement>(
+      ".theme-toggle button",
+    );
+    act(() => {
+      themeButtons[1]!.click();
+    });
+    expect(lastScheduled()?.structuredContent?.preview).toEqual({
+      theme: "dark",
+      payloadMode: "example",
+      validationStatus: "valid",
+      errorCount: 0,
+    });
+
+    // Valid custom JSON payload
+    const editor =
+      document.querySelector<HTMLTextAreaElement>("#payload-editor")!;
+    const setEditor = (value: string) => {
+      act(() => {
+        const descriptor = Object.getOwnPropertyDescriptor(
+          HTMLTextAreaElement.prototype,
+          "value",
+        );
+        descriptor?.set?.call(editor, value);
+        editor.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    const validCustom = JSON.stringify(
+      { title: "Custom", left: "L", right: "R" },
+      null,
+      2,
+    );
+    setEditor(validCustom);
+    await vi.waitFor(() => {
+      expect(callTool).toHaveBeenCalledWith("renderPreview", {
+        payloadText: validCustom,
+      });
+    });
+    expect(lastScheduled()?.structuredContent?.preview).toEqual({
+      theme: "dark",
+      payloadMode: "custom",
+      validationStatus: "valid",
+      errorCount: 0,
+    });
+
+    // Invalid payload
+    setEditor(JSON.stringify({ title: "Only title" }));
+    expect(lastScheduled()?.structuredContent?.preview).toEqual({
+      theme: "dark",
+      payloadMode: "custom",
+      validationStatus: "invalid",
+      errorCount: 2,
+    });
+
+    // Reset to Example
+    const resetBtn =
+      document.querySelector<HTMLButtonElement>(".reset-button")!;
+    act(() => {
+      resetBtn.click();
+    });
+    expect(lastScheduled()?.structuredContent?.preview).toEqual({
+      theme: "dark",
+      payloadMode: "example",
+      validationStatus: "valid",
+      errorCount: 0,
+    });
+
+    // Rejected scheduleModelContext is silently isolated and rolls back dedupe key
+    scheduleModelContext.mockRejectedValueOnce(new Error("RPC rejected"));
+    act(() => {
+      themeButtons[0]!.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(
+      document.querySelector(".slide-stage")?.getAttribute("data-theme"),
+    ).toBe("light");
+
+    // Synchronous throw in scheduleModelContext is also silently isolated
+    scheduleModelContext.mockImplementationOnce(() => {
+      throw new Error("Sync context error");
+    });
+    act(() => {
+      themeButtons[1]!.click();
+    });
+    expect(
+      document.querySelector(".slide-stage")?.getAttribute("data-theme"),
+    ).toBe("dark");
+
+    // close() clears context before connection.close(), idempotent on second call
+    act(() => {
+      handle.close();
+      handle.close();
+    });
+    expect(updateModelContext).toHaveBeenCalledTimes(1);
+    expect(updateModelContext).toHaveBeenCalledWith(null);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(["clear", "close"]);
+
+    // Instance 2: pagehide clears context before connection.close(), even on sync throw
+    mountSsr();
+    const pagehideEvents: string[] = [];
+    const pagehideUpdate = vi.fn().mockImplementation(() => {
+      pagehideEvents.push("clear");
+      throw new Error("Sync clear failure");
+    });
+    const pagehideClose = vi.fn().mockImplementation(() => {
+      pagehideEvents.push("close");
+    });
+    await mod.hydrateTemplateViewer({
+      connect: () =>
+        Promise.resolve({
+          callTool: vi.fn(),
+          close: pagehideClose,
+          scheduleModelContext: vi.fn().mockResolvedValue(undefined),
+          updateModelContext: pagehideUpdate,
+        }),
+    });
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(pagehideUpdate).toHaveBeenCalledTimes(1);
+    expect(pagehideUpdate).toHaveBeenCalledWith(null);
+    expect(pagehideClose).toHaveBeenCalledTimes(1);
+    expect(pagehideEvents).toEqual(["clear", "close"]);
+
+    // Instance 3: legacy stub without optional model-context methods
+    mountSsr();
+    const legacyClose = vi.fn();
+    const legacyHandle = await mod.hydrateTemplateViewer({
+      connect: () =>
+        Promise.resolve({
+          callTool: vi.fn(),
+          close: legacyClose,
+        }),
+    });
+    const legacyButtons = document.querySelectorAll<HTMLButtonElement>(
+      ".theme-toggle button",
+    );
+    act(() => {
+      legacyButtons[1]!.click();
+    });
+    expect(
+      document.querySelector(".slide-stage")?.getAttribute("data-theme"),
+    ).toBe("dark");
+    act(() => {
+      legacyHandle.close();
+    });
+    expect(legacyClose).toHaveBeenCalledTimes(1);
+  });
 });

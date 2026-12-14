@@ -1,11 +1,51 @@
 import { useEffect, useRef, useState } from "react";
+import type { McpAppModelContextParams } from "@ipab/mcp-apps-sdk/view";
 import type { RenderPreviewResult, TemplateViewData } from "./model.js";
 import { validateJsonPayload } from "./validate.js";
+
+export interface TemplateViewerModelContextInput {
+  readonly templateId: string;
+  readonly templateTitle: string;
+  readonly templateVersion: number;
+  readonly theme: "light" | "dark";
+  readonly payloadMode: "example" | "custom";
+  readonly validationStatus: "valid" | "invalid";
+  readonly errorCount: number;
+}
+
+export function buildTemplateViewerModelContext(
+  input: TemplateViewerModelContextInput,
+): McpAppModelContextParams {
+  const validationSummary =
+    input.validationStatus === "invalid"
+      ? `invalid (${String(input.errorCount)} ${input.errorCount === 1 ? "error" : "errors"})`
+      : "valid";
+  const text = `Slide Template Viewer — Template "${input.templateTitle}" (id="${input.templateId}", v${String(input.templateVersion)}). Preview: theme=${input.theme}, payload=${input.payloadMode}, validation=${validationSummary}.`;
+
+  return {
+    content: [{ type: "text", text }],
+    structuredContent: {
+      app: "ipab-slide-template-viewer",
+      template: {
+        id: input.templateId,
+        title: input.templateTitle,
+        version: input.templateVersion,
+      },
+      preview: {
+        theme: input.theme,
+        payloadMode: input.payloadMode,
+        validationStatus: input.validationStatus,
+        errorCount: input.errorCount,
+      },
+    },
+  };
+}
 
 export interface TemplateViewerProps extends TemplateViewData {
   readonly onRenderPayload?: (
     payloadText: string,
   ) => Promise<RenderPreviewResult>;
+  readonly onModelContextChange?: (params: McpAppModelContextParams) => void;
   readonly debounceMs?: number;
 }
 
@@ -19,6 +59,7 @@ export function TemplateViewer({
   formattedSchema,
   formattedExample,
   onRenderPayload,
+  onModelContextChange,
   debounceMs = 150,
 }: TemplateViewerProps) {
   const [theme, setTheme] = useState<"light" | "dark">("light");
@@ -34,6 +75,34 @@ export function TemplateViewer({
   const hasErrors = activeErrors.length > 0;
   const isCustomPayload =
     draftPayload !== null && payloadText !== formattedExample;
+  const payloadMode: "example" | "custom" = isCustomPayload
+    ? "custom"
+    : "example";
+  const validationStatus: "valid" | "invalid" = hasErrors ? "invalid" : "valid";
+  const errorCount = activeErrors.length;
+
+  useEffect(() => {
+    onModelContextChange?.(
+      buildTemplateViewerModelContext({
+        templateId: manifest.id,
+        templateTitle: manifest.title,
+        templateVersion: manifest.version,
+        theme,
+        payloadMode,
+        validationStatus,
+        errorCount,
+      }),
+    );
+  }, [
+    manifest.id,
+    manifest.title,
+    manifest.version,
+    theme,
+    payloadMode,
+    validationStatus,
+    errorCount,
+    onModelContextChange,
+  ]);
 
   useEffect(() => {
     requestIdRef.current += 1;

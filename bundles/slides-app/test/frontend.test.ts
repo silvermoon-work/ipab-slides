@@ -5,9 +5,11 @@ import type { RevealApi } from "reveal.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   connectMcpAppView,
+  type McpAppModelContextParams,
   type McpAppViewClient,
 } from "@ipab/open-sdk/mcp-apps/view";
 import {
+  buildSlidesModelContext,
   connectSlidesView,
   mountSlidesApp,
   type FrontendDeckState,
@@ -766,6 +768,28 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
       expect(view.close).toHaveBeenCalledOnce();
     });
 
+    it("forwards scheduleModelContext and updateModelContext to the SDK client", async () => {
+      const view = mockView();
+      view.scheduleModelContext.mockResolvedValue(undefined);
+      view.updateModelContext.mockResolvedValue(undefined);
+      const connection = await connectSlidesView();
+      const params: McpAppModelContextParams = buildSlidesModelContext(
+        makeState(1, "Forwarded Deck"),
+        0,
+        "play",
+      );
+
+      await connection.scheduleModelContext?.(params);
+      expect(view.scheduleModelContext).toHaveBeenCalledOnce();
+      expect(view.scheduleModelContext).toHaveBeenCalledWith(params);
+
+      await connection.updateModelContext?.(null);
+      expect(view.updateModelContext).toHaveBeenCalledOnce();
+      expect(view.updateModelContext).toHaveBeenCalledWith(null);
+
+      connection.close();
+    });
+
     it("surfaces host and malformed-chunk errors rather than returning success", async () => {
       const view = mockView();
       const connection = await connectSlidesView();
@@ -790,6 +814,529 @@ describe("Slides frontend HUD and live polling", { tags: ["unit"] }, () => {
         connection.request("getDeckState", "invalid"),
       ).rejects.toThrow("require an object");
       connection.close();
+    });
+  });
+
+  describe("Model selection context", { tags: ["unit"] }, () => {
+    it("TC-01: reports page-level context only after reveal.initialize and supports empty decks", async () => {
+      let resolveInit!: () => void;
+      const { api, spies } = createMockReveal(true);
+      spies.initialize.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveInit = resolve;
+          }),
+      );
+
+      const nonEmptyState: FrontendDeckState = {
+        ...makeState(1, "Demo Deck"),
+        description: "Quarterly review deck",
+      };
+      const scheduleModelContext = vi.fn().mockResolvedValue(undefined);
+      const updateModelContext = vi.fn().mockResolvedValue(undefined);
+      const close = vi.fn();
+
+      const mountPromise = mountSlidesApp(document, window, {
+        connect: () =>
+          Promise.resolve({
+            request: () => Promise.resolve(nonEmptyState),
+            scheduleModelContext,
+            updateModelContext,
+            close,
+          }),
+        createReveal: () => api,
+        pollIntervalMs: 5000,
+      });
+
+      await vi.waitFor(() => {
+        expect(spies.initialize).toHaveBeenCalledOnce();
+      });
+      expect(scheduleModelContext).not.toHaveBeenCalled();
+
+      resolveInit();
+      const mounted = await mountPromise;
+
+      expect(scheduleModelContext).toHaveBeenCalledTimes(1);
+      const firstCall = scheduleModelContext.mock
+        .calls[0]![0] as McpAppModelContextParams;
+      expect(firstCall.content).toEqual([
+        {
+          type: "text",
+          text: 'Slides app (play view) — Deck "Demo Deck" (rev 1, 2 slides, 2 sections). Selected slide 1/2: id="s1", template="title-hero", section="Section 1" ("sec-1").',
+        },
+      ]);
+      expect(firstCall.structuredContent).toEqual({
+        app: "ipab-slides",
+        viewMode: "play",
+        deck: {
+          title: "Demo Deck",
+          description: "Quarterly review deck",
+          plan: "Deck-level narrative plan",
+          revision: 1,
+          slideCount: 2,
+          sectionCount: 2,
+        },
+        selection: {
+          kind: "slide",
+          slideId: "s1",
+          slideIndex: 0,
+          slideNumber: 1,
+          template: "title-hero",
+          sectionId: "sec-1",
+          sectionTitle: "Section 1",
+          hasNotes: true,
+          notes: "Speaker cue for slide 1.",
+          plan: "Cover thesis",
+        },
+        outline: [
+          {
+            sectionId: "sec-1",
+            title: "Section 1",
+            slideCount: 1,
+            slideIds: ["s1"],
+          },
+          {
+            sectionId: "sec-2",
+            title: "Section 2",
+            slideCount: 1,
+            slideIds: ["s2"],
+          },
+        ],
+      });
+      const serialized = JSON.stringify(firstCall);
+      expect(serialized).not.toContain("sectionsHtml");
+      expect(serialized).not.toContain("themeCss");
+      expect(serialized).not.toContain("templateStyles");
+      expect(serialized).not.toContain("<section");
+
+      mounted.destroy();
+
+      // Empty deck (0 slides)
+      document.documentElement.innerHTML = INDEX_HTML;
+      const emptySchedule = vi.fn().mockResolvedValue(undefined);
+      const emptyUpdate = vi.fn().mockResolvedValue(undefined);
+      const emptyReveal = createMockReveal(true);
+      const emptyMounted = await mountSlidesApp(document, window, {
+        connect: () =>
+          Promise.resolve({
+            request: () => Promise.resolve(makeOutlineState(1, 2)),
+            scheduleModelContext: emptySchedule,
+            updateModelContext: emptyUpdate,
+            close: vi.fn(),
+          }),
+        createReveal: () => emptyReveal.api,
+        pollIntervalMs: 5000,
+      });
+
+      expect(emptySchedule).toHaveBeenCalledTimes(1);
+      const emptyCall = emptySchedule.mock
+        .calls[0]![0] as McpAppModelContextParams;
+      expect(emptyCall.content).toEqual([
+        {
+          type: "text",
+          text: 'Slides app (play view) — Deck "Outline Deck" (rev 1, 0 slides, 2 sections). No slide selected (empty deck).',
+        },
+      ]);
+      expect(emptyCall.structuredContent).toEqual({
+        app: "ipab-slides",
+        viewMode: "play",
+        deck: {
+          title: "Outline Deck",
+          revision: 1,
+          slideCount: 0,
+          sectionCount: 2,
+        },
+        selection: null,
+        outline: [
+          {
+            sectionId: "sec-1",
+            title: "Chapter 1",
+            slideCount: 0,
+            slideIds: [],
+          },
+          {
+            sectionId: "sec-2",
+            title: "Chapter 2",
+            slideCount: 0,
+            slideIds: [],
+          },
+        ],
+      });
+
+      emptyMounted.destroy();
+    });
+
+    it("TC-02: updates context on slidechanged, outline navigation, Author/Play View toggles, HUD hide, and Escape", async () => {
+      const scheduleModelContext = vi.fn().mockResolvedValue(undefined);
+      const { api, emit } = createMockReveal(true);
+      const mounted = await mountSlidesApp(document, window, {
+        connect: () =>
+          Promise.resolve({
+            request: () => Promise.resolve(makeState(1, "Nav Deck")),
+            scheduleModelContext,
+            updateModelContext: vi.fn().mockResolvedValue(undefined),
+            close: vi.fn(),
+          }),
+        createReveal: () => api,
+        pollIntervalMs: 5000,
+      });
+
+      scheduleModelContext.mockClear();
+
+      // 1. slidechanged -> s2 in play view
+      emit("slidechanged", { indexh: 1 });
+      expect(scheduleModelContext).toHaveBeenCalledTimes(1);
+      expect(
+        (scheduleModelContext.mock.calls[0]![0] as McpAppModelContextParams)
+          .structuredContent,
+      ).toMatchObject({
+        viewMode: "play",
+        selection: {
+          kind: "slide",
+          slideId: "s2",
+          slideIndex: 1,
+          slideNumber: 2,
+          sectionId: "sec-2",
+          hasNotes: false,
+        },
+      });
+
+      // 2. Enter Author View
+      document.getElementById("btn-author-view")!.click();
+      expect(scheduleModelContext).toHaveBeenCalledTimes(2);
+      expect(
+        (scheduleModelContext.mock.calls[1]![0] as McpAppModelContextParams)
+          .structuredContent,
+      ).toMatchObject({
+        viewMode: "author",
+        selection: { slideId: "s2", slideIndex: 1, slideNumber: 2 },
+      });
+
+      // 3. Navigate via outline panel to s1
+      const slideTriggers = document.querySelectorAll<HTMLButtonElement>(
+        ".plan-slide-trigger",
+      );
+      slideTriggers[0]!.click();
+      expect(scheduleModelContext).toHaveBeenCalledTimes(3);
+      expect(
+        (scheduleModelContext.mock.calls[2]![0] as McpAppModelContextParams)
+          .structuredContent,
+      ).toMatchObject({
+        viewMode: "author",
+        selection: { slideId: "s1", slideIndex: 0, slideNumber: 1 },
+      });
+
+      // 4. Hide HUD -> auto-exits Author View to play view
+      document.getElementById("btn-toggle-hud")!.click();
+      expect(scheduleModelContext).toHaveBeenCalledTimes(4);
+      expect(
+        (scheduleModelContext.mock.calls[3]![0] as McpAppModelContextParams)
+          .structuredContent,
+      ).toMatchObject({
+        viewMode: "play",
+        selection: { slideId: "s1" },
+      });
+
+      // 5. Show HUD, enter Author View, then Escape back to Play View
+      document.getElementById("btn-show-hud")!.click();
+      document.getElementById("btn-author-view")!.click();
+      expect(scheduleModelContext).toHaveBeenCalledTimes(5);
+      expect(
+        (scheduleModelContext.mock.calls[4]![0] as McpAppModelContextParams)
+          .structuredContent,
+      ).toMatchObject({ viewMode: "author" });
+
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", cancelable: true }),
+      );
+      expect(scheduleModelContext).toHaveBeenCalledTimes(6);
+      expect(
+        (scheduleModelContext.mock.calls[5]![0] as McpAppModelContextParams)
+          .structuredContent,
+      ).toMatchObject({ viewMode: "play" });
+
+      mounted.destroy();
+    });
+
+    it("TC-03: updates context across polling 0->N, reorder preservation, current-slide deletion fallback, and N->0", async () => {
+      const makeThreeSlideState = (
+        revision: number,
+        order: readonly ("s1" | "s2" | "s3")[],
+      ): FrontendDeckState => {
+        const slideMap = {
+          s1: {
+            id: "s1",
+            template: "title-hero",
+            sectionId: "sec-1",
+            sectionTitle: "Section 1",
+          },
+          s2: {
+            id: "s2",
+            template: "bullet-list",
+            sectionId: "sec-1",
+            sectionTitle: "Section 1",
+          },
+          s3: {
+            id: "s3",
+            template: "summary",
+            sectionId: "sec-2",
+            sectionTitle: "Section 2",
+          },
+        };
+        const slides = order.map((id) => slideMap[id]);
+        return {
+          title: "Live Sync Deck",
+          revision,
+          reveal: { transition: "slide", width: 1280, height: 720 },
+          themeCss: "",
+          templateStyles: [],
+          sectionsHtml: slides
+            .map((s) => `<section data-slide-id="${s.id}"></section>`)
+            .join(""),
+          slides,
+          sections: [
+            {
+              id: "sec-1",
+              title: "Section 1",
+              slides: slides
+                .map((s, globalIndex) => ({ ...s, globalIndex }))
+                .filter((s) => s.sectionId === "sec-1")
+                .map(({ id, template, globalIndex }) => ({
+                  id,
+                  template,
+                  globalIndex,
+                })),
+            },
+            {
+              id: "sec-2",
+              title: "Section 2",
+              slides: slides
+                .map((s, globalIndex) => ({ ...s, globalIndex }))
+                .filter((s) => s.sectionId === "sec-2")
+                .map(({ id, template, globalIndex }) => ({
+                  id,
+                  template,
+                  globalIndex,
+                })),
+            },
+          ],
+        };
+      };
+
+      let serverState: FrontendDeckState = makeOutlineState(1, 2);
+      const scheduleModelContext = vi.fn().mockResolvedValue(undefined);
+      const { api, spies, emit } = createMockReveal(true);
+
+      const mounted = await mountSlidesApp(document, window, {
+        connect: () =>
+          Promise.resolve({
+            request: (method: string) =>
+              method === "getDeckRevision"
+                ? Promise.resolve({ revision: serverState.revision })
+                : Promise.resolve(serverState),
+            scheduleModelContext,
+            updateModelContext: vi.fn().mockResolvedValue(undefined),
+            close: vi.fn(),
+          }),
+        createReveal: () => api,
+        pollIntervalMs: 500,
+      });
+
+      scheduleModelContext.mockClear();
+
+      // 1. 0 -> N
+      serverState = makeThreeSlideState(2, ["s1", "s2", "s3"]);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(
+        (scheduleModelContext.mock.lastCall![0] as McpAppModelContextParams)
+          .structuredContent,
+      ).toMatchObject({
+        deck: { revision: 2, slideCount: 3 },
+        selection: { slideId: "s1", slideIndex: 0, slideNumber: 1 },
+      });
+
+      // 2. Move to s2 (index 1), then reorder [s3, s1, s2] -> preserves s2 at index 2
+      emit("slidechanged", { indexh: 1 });
+      spies.getIndices.mockReturnValue({ h: 1, v: 0, f: 0 });
+      serverState = makeThreeSlideState(3, ["s3", "s1", "s2"]);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(
+        (scheduleModelContext.mock.lastCall![0] as McpAppModelContextParams)
+          .structuredContent,
+      ).toMatchObject({
+        deck: { revision: 3, slideCount: 3 },
+        selection: { slideId: "s2", slideIndex: 2, slideNumber: 3 },
+      });
+
+      // 3. Delete current slide s2 -> falls back to index 1 (s1)
+      spies.getIndices.mockReturnValue({ h: 2, v: 0, f: 0 });
+      serverState = makeThreeSlideState(4, ["s3", "s1"]);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(
+        (scheduleModelContext.mock.lastCall![0] as McpAppModelContextParams)
+          .structuredContent,
+      ).toMatchObject({
+        deck: { revision: 4, slideCount: 2 },
+        selection: { slideId: "s1", slideIndex: 1, slideNumber: 2 },
+      });
+
+      // 4. N -> 0
+      serverState = makeOutlineState(5, 2);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(
+        (scheduleModelContext.mock.lastCall![0] as McpAppModelContextParams)
+          .structuredContent,
+      ).toMatchObject({
+        deck: { revision: 5, slideCount: 0 },
+        selection: null,
+      });
+
+      mounted.destroy();
+    });
+
+    it("TC-04: deduplicates identical context, isolates errors with retry, and clears before close on finish/destroy/pagehide", async () => {
+      const order: string[] = [];
+      const scheduleModelContext = vi.fn().mockResolvedValue(undefined);
+      const updateModelContext = vi.fn(() => {
+        order.push("updateModelContext");
+        return Promise.resolve();
+      });
+      const close = vi.fn(() => {
+        order.push("close");
+      });
+      const { api, emit } = createMockReveal(true);
+
+      const mounted = await mountSlidesApp(document, window, {
+        connect: () =>
+          Promise.resolve({
+            request: (method: string) => {
+              if (method === "finish") {
+                return Promise.resolve({ bundleCid: "bafy-end", revision: 1 });
+              }
+              return Promise.resolve(makeState(1, "Dedup Deck"));
+            },
+            scheduleModelContext,
+            updateModelContext,
+            close,
+          }),
+        createReveal: () => api,
+        pollIntervalMs: 5000,
+      });
+
+      scheduleModelContext.mockClear();
+
+      // 1. Same-value dedup: repeated slidechanged(0) and redundant HUD hide in play view
+      emit("slidechanged", { indexh: 0 });
+      document.getElementById("btn-toggle-hud")!.click();
+      expect(scheduleModelContext).not.toHaveBeenCalled();
+
+      // Outline click navigateToSlide(1) followed by slidechanged(1) -> only 1 call
+      document.getElementById("btn-show-hud")!.click();
+      const slideTriggers = document.querySelectorAll<HTMLButtonElement>(
+        ".plan-slide-trigger",
+      );
+      slideTriggers[1]!.click();
+      emit("slidechanged", { indexh: 1 });
+      expect(scheduleModelContext).toHaveBeenCalledTimes(1);
+
+      // 2. Error isolation & key rollback retry (rejected Promise)
+      scheduleModelContext.mockRejectedValueOnce(new Error("RPC failed"));
+      emit("slidechanged", { indexh: 0 });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(document.getElementById("hud-status")?.hidden).toBe(true);
+      expect(document.getElementById("hud-section")?.textContent).toBe(
+        "Section 1",
+      );
+
+      // Retry with same state succeeds after rollback
+      scheduleModelContext.mockResolvedValueOnce(undefined);
+      emit("slidechanged", { indexh: 0 });
+      expect(scheduleModelContext).toHaveBeenCalledTimes(3);
+
+      // Synchronous throw isolation & rollback
+      scheduleModelContext.mockImplementationOnce(() => {
+        throw new Error("sync boom");
+      });
+      emit("slidechanged", { indexh: 1 });
+      scheduleModelContext.mockResolvedValueOnce(undefined);
+      emit("slidechanged", { indexh: 1 });
+      expect(scheduleModelContext).toHaveBeenCalledTimes(5);
+
+      // 3. finish clears context before close and prevents further updates
+      scheduleModelContext.mockClear();
+      document.getElementById("btn-finish")!.click();
+      await vi.waitFor(() => {
+        expect(close).toHaveBeenCalledTimes(1);
+      });
+      expect(updateModelContext).toHaveBeenCalledTimes(1);
+      expect(updateModelContext).toHaveBeenCalledWith(null);
+      expect(order).toEqual(["updateModelContext", "close"]);
+
+      emit("slidechanged", { indexh: 0 });
+      expect(scheduleModelContext).not.toHaveBeenCalled();
+      mounted.destroy();
+      expect(updateModelContext).toHaveBeenCalledTimes(1);
+
+      // 4a. destroy clears before close and is idempotent
+      document.documentElement.innerHTML = INDEX_HTML;
+      const destroyOrder: string[] = [];
+      const destroyUpdate = vi.fn(() => {
+        destroyOrder.push("updateModelContext");
+        return Promise.resolve();
+      });
+      const destroyClose = vi.fn(() => {
+        destroyOrder.push("close");
+      });
+      const revealA = createMockReveal(true);
+      const instanceA = await mountSlidesApp(document, window, {
+        connect: () =>
+          Promise.resolve({
+            request: () => Promise.resolve(makeState(1, "Instance A")),
+            scheduleModelContext: vi.fn().mockResolvedValue(undefined),
+            updateModelContext: destroyUpdate,
+            close: destroyClose,
+          }),
+        createReveal: () => revealA.api,
+        pollIntervalMs: 5000,
+      });
+
+      instanceA.destroy();
+      instanceA.destroy();
+      expect(destroyUpdate).toHaveBeenCalledTimes(1);
+      expect(destroyUpdate).toHaveBeenCalledWith(null);
+      expect(destroyClose).toHaveBeenCalledTimes(1);
+      expect(destroyOrder).toEqual(["updateModelContext", "close"]);
+
+      // 4b. pagehide clears before close and silently swallows rejected updateModelContext
+      document.documentElement.innerHTML = INDEX_HTML;
+      const pagehideOrder: string[] = [];
+      const pagehideUpdate = vi.fn(() => {
+        pagehideOrder.push("updateModelContext");
+        return Promise.reject(new Error("Host closed"));
+      });
+      const pagehideClose = vi.fn(() => {
+        pagehideOrder.push("close");
+      });
+      const revealB = createMockReveal(true);
+      await mountSlidesApp(document, window, {
+        connect: () =>
+          Promise.resolve({
+            request: () => Promise.resolve(makeState(1, "Instance B")),
+            scheduleModelContext: vi.fn().mockResolvedValue(undefined),
+            updateModelContext: pagehideUpdate,
+            close: pagehideClose,
+          }),
+        createReveal: () => revealB.api,
+        pollIntervalMs: 5000,
+      });
+
+      window.dispatchEvent(new Event("pagehide"));
+      await Promise.resolve();
+      expect(pagehideUpdate).toHaveBeenCalledTimes(1);
+      expect(pagehideUpdate).toHaveBeenCalledWith(null);
+      expect(pagehideClose).toHaveBeenCalledTimes(1);
+      expect(pagehideOrder).toEqual(["updateModelContext", "close"]);
     });
   });
 });

@@ -24,6 +24,14 @@ slide-deck Bundles (`slideDeckType`) with `reveal.js` and MCP.
   outline support, live polling sync on revision changes, inline data-URI asset
   resolution, standalone HTML export (excluding authoring `plan` notes),
   checkpoint, and finish controls.
+- **Model Selection Context**: Synchronizes page-level selection context
+  (`app: "ipab-slides"`, `viewMode`, deck summary, active slide metadata or
+  `null` on empty decks, and section outline) to the MCP App host via
+  `scheduleModelContext` after `reveal.js` initialization and on slide changes,
+  outline navigation, revision polling updates, and Author/Play View toggles,
+  with same-value deduplication and silent error isolation. Clears context via
+  `updateModelContext(null)` before closing on `finish`, `destroy`, and
+  `pagehide`.
 
 View-only tools are marked with `visibility: ["app"]`. Their structured results
 contain JSON chunks (`resultId`, `json`, `nextOffset`); use `readViewResult` to

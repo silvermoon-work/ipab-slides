@@ -1,4 +1,7 @@
-import { connectMcpAppView } from "@ipab/open-sdk/mcp-apps/view";
+import {
+  connectMcpAppView,
+  type McpAppModelContextParams,
+} from "@ipab/open-sdk/mcp-apps/view";
 import Reveal, { type RevealApi, type RevealConfig } from "reveal.js";
 import Notes from "reveal.js/plugin/notes";
 import "reveal.js/reveal.css";
@@ -52,9 +55,125 @@ export interface FrontendDeckState {
   readonly sections: readonly FrontendOutlineSection[];
 }
 
+export type SlidesViewMode = "play" | "author";
+
+export interface SlidesModelContextStructuredContent {
+  readonly app: "ipab-slides";
+  readonly viewMode: SlidesViewMode;
+  readonly deck: {
+    readonly title: string;
+    readonly revision: number;
+    readonly slideCount: number;
+    readonly sectionCount: number;
+    readonly description?: string;
+    readonly plan?: string;
+  };
+  readonly selection: {
+    readonly kind: "slide";
+    readonly slideId: string;
+    readonly slideIndex: number;
+    readonly slideNumber: number;
+    readonly template: string;
+    readonly sectionId: string;
+    readonly sectionTitle: string;
+    readonly hasNotes: boolean;
+    readonly notes?: string;
+    readonly plan?: string;
+  } | null;
+  readonly outline: readonly {
+    readonly sectionId: string;
+    readonly title: string;
+    readonly slideCount: number;
+    readonly slideIds: readonly string[];
+  }[];
+}
+
 export interface FrontendWebConnection {
   request(method: string, input: unknown): Promise<unknown>;
+  scheduleModelContext?(params: McpAppModelContextParams | null): Promise<void>;
+  updateModelContext?(params: McpAppModelContextParams | null): Promise<void>;
   close(): void;
+}
+
+export function buildSlidesModelContext(
+  state: FrontendDeckState,
+  activeSlideIndex: number,
+  viewMode: SlidesViewMode,
+): McpAppModelContextParams {
+  const slideCount = state.slides.length;
+  const sectionCount = state.sections.length;
+  const activeSlide =
+    activeSlideIndex >= 0 ? state.slides[activeSlideIndex] : undefined;
+
+  const deck: SlidesModelContextStructuredContent["deck"] = {
+    title: state.title,
+    revision: state.revision,
+    slideCount,
+    sectionCount,
+    ...(state.description !== undefined && state.description.length > 0
+      ? { description: state.description }
+      : {}),
+    ...(state.plan !== undefined && state.plan.length > 0
+      ? { plan: state.plan }
+      : {}),
+  };
+
+  let selection: SlidesModelContextStructuredContent["selection"] = null;
+  if (activeSlide !== undefined) {
+    let slidePlan: string | undefined;
+    for (const section of state.sections) {
+      const match = section.slides.find((slide) => slide.id === activeSlide.id);
+      if (match !== undefined) {
+        slidePlan = match.plan;
+        break;
+      }
+    }
+    const hasNotes =
+      activeSlide.notes !== undefined && activeSlide.notes.length > 0;
+    selection = {
+      kind: "slide",
+      slideId: activeSlide.id,
+      slideIndex: activeSlideIndex,
+      slideNumber: activeSlideIndex + 1,
+      template: activeSlide.template,
+      sectionId: activeSlide.sectionId,
+      sectionTitle: activeSlide.sectionTitle,
+      hasNotes,
+      ...(hasNotes ? { notes: activeSlide.notes } : {}),
+      ...(slidePlan !== undefined && slidePlan.length > 0
+        ? { plan: slidePlan }
+        : {}),
+    };
+  }
+
+  const outline: SlidesModelContextStructuredContent["outline"] =
+    state.sections.map((section) => ({
+      sectionId: section.id,
+      title: section.title,
+      slideCount: section.slides.length,
+      slideIds: section.slides.map((slide) => slide.id),
+    }));
+
+  const structuredContent: SlidesModelContextStructuredContent = {
+    app: "ipab-slides",
+    viewMode,
+    deck,
+    selection,
+    outline,
+  };
+
+  const slideCountLabel = `${slideCount} ${slideCount === 1 ? "slide" : "slides"}`;
+  const sectionCountLabel = `${sectionCount} ${sectionCount === 1 ? "section" : "sections"}`;
+  const prefix = `Slides app (${viewMode} view) — Deck "${state.title}" (rev ${state.revision}, ${slideCountLabel}, ${sectionCountLabel}).`;
+  const text =
+    selection !== null
+      ? `${prefix} Selected slide ${selection.slideNumber}/${slideCount}: id="${selection.slideId}", template="${selection.template}", section="${selection.sectionTitle}" ("${selection.sectionId}").`
+      : `${prefix} No slide selected (empty deck).`;
+
+  return {
+    content: [{ type: "text", text }],
+    structuredContent: { ...structuredContent },
+  };
 }
 
 export interface MountSlidesOptions {
@@ -99,6 +218,8 @@ export async function connectSlidesView(): Promise<FrontendWebConnection> {
       }
       return JSON.parse(parts.join("")) as unknown;
     },
+    scheduleModelContext: (params) => view.scheduleModelContext(params),
+    updateModelContext: (params) => view.updateModelContext(params),
     close: () => {
       view.close();
     },
@@ -403,9 +524,52 @@ export async function mountSlidesApp(
   let currentRevision = -1;
   let currentSlideIndex = -1;
   let currentSlideId: string | undefined;
+  let initialized = false;
+  let contextCleared = false;
+  let lastContextKey: string | null = null;
   let stopped = false;
   let busy = false;
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const getViewMode = (): SlidesViewMode =>
+    planPanel.hidden ? "play" : "author";
+
+  const syncModelContext = () => {
+    if (stopped || !initialized || !connection.scheduleModelContext) return;
+    const params = buildSlidesModelContext(
+      currentState,
+      currentSlideIndex,
+      getViewMode(),
+    );
+    const nextKey = JSON.stringify(params);
+    if (nextKey === lastContextKey) return;
+    lastContextKey = nextKey;
+    try {
+      void Promise.resolve(connection.scheduleModelContext(params)).catch(
+        () => {
+          if (lastContextKey === nextKey) {
+            lastContextKey = null;
+          }
+        },
+      );
+    } catch {
+      if (lastContextKey === nextKey) {
+        lastContextKey = null;
+      }
+    }
+  };
+
+  const clearModelContext = () => {
+    if (contextCleared) return;
+    contextCleared = true;
+    lastContextKey = null;
+    if (!connection.updateModelContext) return;
+    try {
+      void Promise.resolve(connection.updateModelContext(null)).catch(() => {});
+    } catch {
+      // Ignore context cleanup errors during teardown.
+    }
+  };
 
   const showStatus = (message: string, persist = false) => {
     statusEl.textContent = message;
@@ -479,6 +643,7 @@ export async function mountSlidesApp(
       currentSlideIndex,
       navigateToSlide,
     );
+    syncModelContext();
   };
 
   const applyDeckDom = (state: FrontendDeckState, targetSlideIndex: number) => {
@@ -516,6 +681,8 @@ export async function mountSlidesApp(
     ...toRevealConfig(initialState.reveal),
     plugins: [Notes],
   });
+  initialized = true;
+  syncModelContext();
 
   const onSlideChanged = (event: unknown) => {
     if (currentState.slides.length === 0) return;
@@ -551,6 +718,7 @@ export async function mountSlidesApp(
     if (enabled !== wasEnabled && currentState.slides.length > 0) {
       reveal.layout();
     }
+    syncModelContext();
   };
 
   const setHudVisible = (visible: boolean) => {
@@ -665,6 +833,7 @@ export async function mountSlidesApp(
       showStatus(`Finished (rev ${saved.revision}): ${saved.bundleCid}`, true);
       stopped = true;
       window.clearInterval(pollTimer);
+      clearModelContext();
       connection.close();
       for (const button of [btnCheckpoint, btnFinish, btnExport]) {
         (button as HTMLButtonElement).disabled = true;
@@ -737,12 +906,14 @@ export async function mountSlidesApp(
     }
     window.removeEventListener("keydown", onKeyDownCapture, true);
     window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("pagehide", destroy);
     revealEvents.off?.("slidechanged", onSlideChanged);
     try {
       reveal.destroy();
     } catch {
       // Ignore destroy errors during teardown.
     }
+    clearModelContext();
     connection.close();
   };
 

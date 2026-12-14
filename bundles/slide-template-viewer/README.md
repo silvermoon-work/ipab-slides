@@ -29,6 +29,13 @@ client calls the app-only `renderPreview` tool through `connectMcpAppView`;
 there is no local HTTP server. The legacy `--no-open` argument is accepted for
 compatibility but browser presentation is now controlled by the MCP Host.
 
+While open, the browser client reports lightweight template metadata and live
+preview state (template ID/title/version, Light/Dark theme, example/custom
+payload mode, and validation status/error count — excluding large schema,
+source, HTML, or payload text) to the MCP Host via `scheduleModelContext`. On
+`close()`, `pagehide`, or `AbortSignal` teardown, it clears the context with
+`updateModelContext(null)` before closing the connection.
+
 ## Limits
 
 - `implementation.entry` is bounded to 2 MiB of valid UTF-8.

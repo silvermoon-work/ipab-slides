@@ -8,7 +8,10 @@ import {
   type RenderPreviewResult,
   type TemplateViewData,
 } from "../src/shared/model.js";
-import { TemplateViewer } from "../src/shared/viewer.js";
+import {
+  buildTemplateViewerModelContext,
+  TemplateViewer,
+} from "../src/shared/viewer.js";
 
 function makeViewData(
   overrides: Partial<TemplateViewData> = {},
@@ -374,5 +377,163 @@ describe("slide template viewer component", { tags: ["unit"] }, () => {
     expect(host.querySelector('[role="status"]')?.textContent).toContain(
       "RPC transport down",
     );
+  });
+
+  test("buildTemplateViewerModelContext formats lightweight metadata and validation counts", () => {
+    const valid = buildTemplateViewerModelContext({
+      templateId: "two-column",
+      templateTitle: "Two Column Comparison",
+      templateVersion: 1,
+      theme: "light",
+      payloadMode: "example",
+      validationStatus: "valid",
+      errorCount: 0,
+    });
+    expect(valid.content).toEqual([
+      {
+        type: "text",
+        text: 'Slide Template Viewer — Template "Two Column Comparison" (id="two-column", v1). Preview: theme=light, payload=example, validation=valid.',
+      },
+    ]);
+    expect(valid.structuredContent).toEqual({
+      app: "ipab-slide-template-viewer",
+      template: {
+        id: "two-column",
+        title: "Two Column Comparison",
+        version: 1,
+      },
+      preview: {
+        theme: "light",
+        payloadMode: "example",
+        validationStatus: "valid",
+        errorCount: 0,
+      },
+    });
+
+    const oneError = buildTemplateViewerModelContext({
+      templateId: "two-column",
+      templateTitle: "Two Column Comparison",
+      templateVersion: 1,
+      theme: "dark",
+      payloadMode: "custom",
+      validationStatus: "invalid",
+      errorCount: 1,
+    });
+    expect(oneError.content?.[0]?.text).toContain(
+      "validation=invalid (1 error)",
+    );
+
+    const twoErrors = buildTemplateViewerModelContext({
+      templateId: "two-column",
+      templateTitle: "Two Column Comparison",
+      templateVersion: 1,
+      theme: "dark",
+      payloadMode: "custom",
+      validationStatus: "invalid",
+      errorCount: 2,
+    });
+    expect(twoErrors.content?.[0]?.text).toContain(
+      "validation=invalid (2 errors)",
+    );
+  });
+
+  test("emits lightweight model context updates across mount, theme, custom payload, validation error, and reset", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.useFakeTimers();
+
+    const onModelContextChange =
+      vi.fn<
+        (params: ReturnType<typeof buildTemplateViewerModelContext>) => void
+      >();
+    const onRenderPayload = vi
+      .fn<(payloadText: string) => Promise<RenderPreviewResult>>()
+      .mockResolvedValue({
+        ok: true,
+        html: '<div class="two-col"><h1>Custom</h1></div>',
+      });
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+
+    act(() => {
+      root!.render(
+        <TemplateViewer
+          {...makeViewData()}
+          onRenderPayload={onRenderPayload}
+          onModelContextChange={onModelContextChange}
+          debounceMs={50}
+        />,
+      );
+    });
+
+    const lastContext = () => onModelContextChange.mock.calls.at(-1)?.[0];
+
+    expect(lastContext()?.content).toHaveLength(1);
+    expect(lastContext()?.content?.[0]?.type).toBe("text");
+    expect(lastContext()?.structuredContent).toEqual({
+      app: "ipab-slide-template-viewer",
+      template: {
+        id: "two-column",
+        title: "Two Column Comparison",
+        version: 1,
+      },
+      preview: {
+        theme: "light",
+        payloadMode: "example",
+        validationStatus: "valid",
+        errorCount: 0,
+      },
+    });
+
+    const buttons = host.querySelectorAll<HTMLButtonElement>(
+      ".theme-toggle button",
+    );
+    act(() => {
+      buttons[1]!.click();
+    });
+    expect(lastContext()?.structuredContent?.preview).toEqual({
+      theme: "dark",
+      payloadMode: "example",
+      validationStatus: "valid",
+      errorCount: 0,
+    });
+
+    const editor = host.querySelector<HTMLTextAreaElement>("#payload-editor")!;
+    setEditorValue(
+      editor,
+      JSON.stringify({ title: "Custom", left: "A", right: "B" }, null, 2),
+    );
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(lastContext()?.structuredContent?.preview).toEqual({
+      theme: "dark",
+      payloadMode: "custom",
+      validationStatus: "valid",
+      errorCount: 0,
+    });
+
+    setEditorValue(editor, JSON.stringify({ title: "Missing columns" }));
+    expect(lastContext()?.structuredContent?.preview).toEqual({
+      theme: "dark",
+      payloadMode: "custom",
+      validationStatus: "invalid",
+      errorCount: 2,
+    });
+
+    const resetBtn = host.querySelector<HTMLButtonElement>(".reset-button")!;
+    act(() => {
+      resetBtn.click();
+    });
+    expect(lastContext()?.structuredContent?.preview).toEqual({
+      theme: "dark",
+      payloadMode: "example",
+      validationStatus: "valid",
+      errorCount: 0,
+    });
   });
 });

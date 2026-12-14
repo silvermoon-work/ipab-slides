@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { hydrateRoot } from "react-dom/client";
 import {
   connectMcpAppView,
+  type McpAppModelContextParams,
   type McpAppViewClient,
 } from "@ipab/mcp-apps-sdk/view";
 import {
@@ -36,7 +37,10 @@ export function parseRenderPreviewResult(value: unknown): RenderPreviewResult {
 export async function hydrateTemplateViewer(
   options: {
     readonly connect?: () => Promise<
-      Pick<McpAppViewClient, "callTool" | "close">
+      Pick<McpAppViewClient, "callTool" | "close"> &
+        Partial<
+          Pick<McpAppViewClient, "scheduleModelContext" | "updateModelContext">
+        >
     >;
     readonly signal?: AbortSignal;
     readonly onRecoverableError?: (error: unknown) => void;
@@ -65,6 +69,29 @@ export async function hydrateTemplateViewer(
     options.signal.throwIfAborted();
   }
 
+  let closed = false;
+  let lastContextKey: string | null = null;
+
+  const onModelContextChange = (params: McpAppModelContextParams): void => {
+    if (closed) return;
+    const scheduleModelContext = connection.scheduleModelContext;
+    if (!scheduleModelContext) return;
+    const nextKey = JSON.stringify(params);
+    if (nextKey === lastContextKey) return;
+    lastContextKey = nextKey;
+    const rollback = () => {
+      if (lastContextKey === nextKey) {
+        lastContextKey = null;
+      }
+    };
+    try {
+      const pending = scheduleModelContext.call(connection, params);
+      void Promise.resolve(pending).catch(rollback);
+    } catch {
+      rollback();
+    }
+  };
+
   const onRenderPayload = async (
     payloadText: string,
   ): Promise<RenderPreviewResult> => {
@@ -77,7 +104,11 @@ export async function hydrateTemplateViewer(
   try {
     root = hydrateRoot(
       container,
-      createElement(TemplateViewer, { ...data, onRenderPayload }),
+      createElement(TemplateViewer, {
+        ...data,
+        onRenderPayload,
+        onModelContextChange,
+      }),
       {
         identifierPrefix: IDENTIFIER_PREFIX,
         onRecoverableError(error) {
@@ -94,12 +125,18 @@ export async function hydrateTemplateViewer(
     throw error;
   }
 
-  let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
+    lastContextKey = null;
     window.removeEventListener("pagehide", close);
     options.signal?.removeEventListener("abort", close);
+    try {
+      const pending = connection.updateModelContext?.(null);
+      void Promise.resolve(pending).catch(() => {});
+    } catch {
+      // Ignore model-context clear failures during teardown.
+    }
     try {
       root.unmount();
     } finally {
