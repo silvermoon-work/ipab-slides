@@ -9,9 +9,6 @@ catalogs:
     '@eslint/js':
       specifier: 10.0.1
       version: 10.0.1
-    '@ipab/app-sdk':
-      specifier: 0.1.0-rc.0
-      version: 0.1.0-rc.0
     '@ipab/bundle':
       specifier: 0.1.0-rc.13
       version: 0.1.0-rc.13
@@ -21,18 +18,12 @@ catalogs:
     '@ipab/cli':
       specifier: 0.1.0-rc.21
       version: 0.1.0-rc.21
-    '@ipab/mcp-apps-sdk':
-      specifier: 0.1.0-rc.0
-      version: 0.1.0-rc.0
-    '@ipab/open-sdk':
-      specifier: 0.1.0-rc.3
-      version: 0.1.0-rc.3
+    '@ipab/viewer-sdk':
+      specifier: 0.2.0
+      version: 0.2.0
     '@ipld/car':
       specifier: 5.4.6
       version: 5.4.6
-    '@modelcontextprotocol/sdk':
-      specifier: 1.32.2
-      version: 1.32.2
     '@types/node':
       specifier: 26.6.6
       version: 26.6.6
@@ -155,18 +146,15 @@ importers:
 
   bundles/slide-template-viewer:
     dependencies:
-      '@ipab/app-sdk':
-        specifier: 'catalog:'
-        version: 0.1.0-rc.0
       '@ipab/bundle':
         specifier: 'catalog:'
         version: 0.1.0-rc.13(supports-color@10.2.2)
-      '@ipab/mcp-apps-sdk':
-        specifier: 'catalog:'
-        version: 0.1.0-rc.0(supports-color@10.2.2)
       '@ipab/slides-spec':
         specifier: workspace:*
         version: link:../../packages/slides-spec
+      '@ipab/viewer-sdk':
+        specifier: 'catalog:'
+        version: 0.2.0(supports-color@10.2.2)
       react:
         specifier: 'catalog:'
         version: 19.3.1
@@ -219,73 +207,6 @@ importers:
       yaml:
         specifier: 'catalog:'
         version: 2.9.1
-
-  bundles/slides-app:
-    dependencies:
-      '@ipab/bundle':
-        specifier: 'catalog:'
-        version: 0.1.0-rc.13(supports-color@10.2.2)
-      '@ipab/open-sdk':
-        specifier: 'catalog:'
-        version: 0.1.0-rc.3(supports-color@10.2.2)
-      '@ipab/slides-spec':
-        specifier: workspace:*
-        version: link:../../packages/slides-spec
-      '@modelcontextprotocol/sdk':
-        specifier: 'catalog:'
-        version: 1.32.2(supports-color@10.2.2)(zod@4.6.7)
-      react:
-        specifier: 'catalog:'
-        version: 19.3.1
-      react-dom:
-        specifier: 'catalog:'
-        version: 19.3.1(react@19.3.1)
-      reveal.js:
-        specifier: 'catalog:'
-        version: 6.0.2
-      yaml:
-        specifier: 'catalog:'
-        version: 2.9.1
-      zod:
-        specifier: 'catalog:'
-        version: 4.6.7
-    devDependencies:
-      '@ipab/bundle-builder':
-        specifier: 'catalog:'
-        version: 0.1.0-rc.13(supports-color@10.2.2)
-      '@ipab/cli':
-        specifier: 'catalog:'
-        version: 0.1.0-rc.21(supports-color@10.2.2)
-      '@ipab/slides-templates':
-        specifier: workspace:*
-        version: link:../slides-templates
-      '@types/node':
-        specifier: 'catalog:'
-        version: 26.6.6
-      '@types/react':
-        specifier: 'catalog:'
-        version: 19.3.0
-      '@types/react-dom':
-        specifier: 'catalog:'
-        version: 19.3.0(@types/react@19.3.0)
-      '@vitest/coverage-v8':
-        specifier: 'catalog:'
-        version: 5.1.0(vitest@5.1.0)
-      esbuild:
-        specifier: 'catalog:'
-        version: 0.28.2
-      jsdom:
-        specifier: 'catalog:'
-        version: 26.1.0(supports-color@10.2.2)
-      typescript:
-        specifier: 'catalog:'
-        version: 6.0.3
-      vite:
-        specifier: 'catalog:'
-        version: 8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(yaml@2.9.1)
-      vitest:
-        specifier: 'catalog:'
-        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(yaml@2.9.1))
 
   bundles/slides-templates:
     dependencies:
@@ -317,6 +238,70 @@ importers:
       yaml:
         specifier: 'catalog:'
         version: 2.9.1
+
+  bundles/slides-viewer:
+    dependencies:
+      '@ipab/bundle':
+        specifier: 'catalog:'
+        version: 0.1.0-rc.13(supports-color@10.2.2)
+      '@ipab/slides-spec':
+        specifier: workspace:*
+        version: link:../../packages/slides-spec
+      '@ipab/viewer-sdk':
+        specifier: 'catalog:'
+        version: 0.2.0(supports-color@10.2.2)
+      react:
+        specifier: 'catalog:'
+        version: 19.3.1
+      react-dom:
+        specifier: 'catalog:'
+        version: 19.3.1(react@19.3.1)
+      reveal.js:
+        specifier: 'catalog:'
+        version: 6.0.2
+      yaml:
+        specifier: 'catalog:'
+        version: 2.9.1
+      zod:
+        specifier: 'catalog:'
+        version: 4.6.7
+    devDependencies:
+      '@ipab/bundle-builder':
+        specifier: 'catalog:'
+        version: 0.1.0-rc.13(supports-color@10.2.2)
+      '@ipab/cli':
+        specifier: 'catalog:'
+        version: 0.1.0-rc.21(supports-color@10.2.2)
+      '@ipab/slides-templates':
+        specifier: workspace:*
+        version: link:../slides-templates
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.6
+      '@types/react':
+        specifier: 'catalog:'
+        version: 19.3.0
+      '@types/react-dom':
+        specifier: 'catalog:'
+        version: 19.3.0(@types/react@19.3.0)
+      '@vitest/coverage-v8':
+        specifier: 'catalog:'
+        version: 5.1.0(vitest@5.1.0)
+      esbuild:
+        specifier: 'catalog:'
+        version: 0.28.2
+      jsdom:
+        specifier: 'catalog:'
+        version: 26.1.0(supports-color@10.2.2)
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vite:
+        specifier: 'catalog:'
+        version: 8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(yaml@2.9.1)
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(jsdom@26.1.0(supports-color@10.2.2))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(yaml@2.9.1))
 
   packages/slides-spec:
     dependencies:
@@ -694,12 +679,24 @@ packages:
     resolution: {integrity: sha512-bV0Tgo9K4hfPCek+aMAn81RppFKv2ySDQeMoSZuvTASywNTnVJCArCZE2FWqpvIatKu7VMRLWlR1EazvVhDyhQ==}
     engines: {node: '>=18.18'}
 
+  '@ipab/app-protocol@0.1.0':
+    resolution: {integrity: sha512-Rd2845fVIEGiRDkffzoC2Dwf7d5Doa7fSMmQ8nnhBs1viJmvZUETBDRs4Sb9Gda46Zpn5zQD6FZJyG/fOSmxdQ==}
+    engines: {node: '>=22.20.0'}
+
+  '@ipab/app-sdk@0.1.0':
+    resolution: {integrity: sha512-dswzVLg8sMJHWzGF35bXBj3TFaWQdONVMdvoEg/hJHgRusvFTPLMux1cPZcSfB2SFDnv6pOybF2XHC54C+qfEQ==}
+    engines: {node: '>=22.20.0'}
+
   '@ipab/app-sdk@0.1.0-rc.0':
     resolution: {integrity: sha512-+LjVtOwMBgo16KU6RugbibJpGLob4J83YFNximyAD247yu7SmLJpMoamIZJDPWuvwKLeon+KNdTobuq2g+Z03Q==}
     engines: {node: '>=22.20.0'}
 
   '@ipab/bundle-builder@0.1.0-rc.13':
     resolution: {integrity: sha512-bLZaeKkskihFIb5A16JH4V+KgcN/CicOKv1ldfDRghrJgFkuwiisTjJ8BEyEw75+dbcma1NpakKDDAGmmjpnOw==}
+    engines: {node: '>=22.20.0'}
+
+  '@ipab/bundle@0.1.0':
+    resolution: {integrity: sha512-4cbkrW/1CsA7ycvcXrsw3EB9w4GJJysSmZBOg0KaeMet+RhvTtqPrYrqQLbOPjnMCnr22KMb7tjobfAzVmhacA==}
     engines: {node: '>=22.20.0'}
 
   '@ipab/bundle@0.1.0-rc.13':
@@ -715,16 +712,20 @@ packages:
     resolution: {integrity: sha512-2a5KZnhrOkqToU0nejOmfVohmLHJWLiaKAA/s/AkyPBVyjj43tLhyeJx3Rp8+m3PucV0nila8ujdYdzBh8SshQ==}
     engines: {node: '>=22.20.0'}
 
+  '@ipab/ipfs-store@0.1.0':
+    resolution: {integrity: sha512-7d9lTYgqg2Uzc6jMXSu2fRZc7OxicxnNqZSZnpSRSN5ENysYZDVACNskyMEgiJcAbH2qnUFfEIKwFKhVmwYNRw==}
+    engines: {node: '>=22.20.0'}
+
   '@ipab/ipfs-store@0.1.0-rc.9':
     resolution: {integrity: sha512-I1w6yTQUarNebgvpLn6hNDYDtrwQ0IAk+O6E/AwvuNOllRfv19LP7Pq8pOXRSESPO/Nzq4+Mlb0jiREUP9DpZA==}
     engines: {node: '>=22.20.0'}
 
-  '@ipab/mcp-apps-sdk@0.1.0-rc.0':
-    resolution: {integrity: sha512-MQHIhCsjUJY253VDyW0JKsQoqXu1AvvQMoYopeZpAJoXuHMmbmL0cYUTPKEg+xw7xkxl9QC3RXW3tlQ74yzVqg==}
+  '@ipab/mcp-apps-sdk@0.1.0':
+    resolution: {integrity: sha512-XMLKl1sSPNZmRzZjSWh1v7Mrw8kbCJWNBd5srvyo9smCo+CCDBOmlbXdb21GEu/vGgYGiB5d39GgMyHPnF/JAg==}
     engines: {node: '>=22.20.0'}
 
-  '@ipab/open-sdk@0.1.0-rc.3':
-    resolution: {integrity: sha512-CpXMoTBqexcaJ7wk0Zj3fSBN5Ey07YgYBMfEGn/8F/5xF8+mCm9ssRobw5GwCTurz4+w1iu5VpalHZgaz86E1g==}
+  '@ipab/viewer-sdk@0.2.0':
+    resolution: {integrity: sha512-RTUoD5H8K2SVuseI7b15Pm0yXMu7/0JBhhooanXzyydAKmCGTpm50/peM4eoHs21O1o3vpi/L4uhbAfwqOIljA==}
     engines: {node: '>=22.20.0'}
 
   '@ipab/web-app-sdk@0.1.0-rc.1':
@@ -3094,6 +3095,12 @@ snapshots:
 
   '@humanwhocodes/retry@0.4.3': {}
 
+  '@ipab/app-protocol@0.1.0': {}
+
+  '@ipab/app-sdk@0.1.0':
+    dependencies:
+      '@ipab/app-protocol': 0.1.0
+
   '@ipab/app-sdk@0.1.0-rc.0': {}
 
   '@ipab/bundle-builder@0.1.0-rc.13(supports-color@10.2.2)':
@@ -3104,6 +3111,18 @@ snapshots:
       ipfs-unixfs: 13.1.2
       ipfs-unixfs-importer: 17.1.1(supports-color@10.2.2)
       multiformats: 14.0.5
+    transitivePeerDependencies:
+      - encoding
+      - supports-color
+
+  '@ipab/bundle@0.1.0(supports-color@10.2.2)':
+    dependencies:
+      '@ipab/ipfs-store': 0.1.0(supports-color@10.2.2)
+      '@ipld/dag-cbor': 10.0.2
+      ajv: 8.20.0
+      multiformats: 14.0.5
+      typebox: 1.4.7
+      yaml: 2.9.1
     transitivePeerDependencies:
       - encoding
       - supports-color
@@ -3161,6 +3180,23 @@ snapshots:
       - encoding
       - supports-color
 
+  '@ipab/ipfs-store@0.1.0(supports-color@10.2.2)':
+    dependencies:
+      '@helia/block-brokers': 5.2.4
+      '@helia/http': 3.0.4
+      '@helia/routers': 4.0.6
+      '@helia/unixfs': 8.0.9(supports-color@10.2.2)
+      '@ipld/dag-cbor': 10.0.2
+      '@ipld/dag-pb': 4.2.0
+      '@silvermoon-work/ipfs-access': 0.1.0
+      '@silvermoon-work/ipfs-payload': 0.1.0
+      blockstore-core: 7.0.1
+      ipfs-unixfs-exporter: 16.2.3
+      multiformats: 14.0.5
+    transitivePeerDependencies:
+      - encoding
+      - supports-color
+
   '@ipab/ipfs-store@0.1.0-rc.9(supports-color@10.2.2)':
     dependencies:
       '@helia/block-brokers': 5.2.4
@@ -3178,20 +3214,20 @@ snapshots:
       - encoding
       - supports-color
 
-  '@ipab/mcp-apps-sdk@0.1.0-rc.0(supports-color@10.2.2)':
+  '@ipab/mcp-apps-sdk@0.1.0(supports-color@10.2.2)':
     dependencies:
-      '@ipab/app-sdk': 0.1.0-rc.0
+      '@ipab/app-sdk': 0.1.0
       '@modelcontextprotocol/sdk': 1.32.2(supports-color@10.2.2)(zod@4.6.7)
       zod: 4.6.7
     transitivePeerDependencies:
       - '@cfworker/json-schema'
       - supports-color
 
-  '@ipab/open-sdk@0.1.0-rc.3(supports-color@10.2.2)':
+  '@ipab/viewer-sdk@0.2.0(supports-color@10.2.2)':
     dependencies:
-      '@ipab/app-sdk': 0.1.0-rc.0
-      '@ipab/bundle': 0.1.0-rc.13(supports-color@10.2.2)
-      '@ipab/mcp-apps-sdk': 0.1.0-rc.0(supports-color@10.2.2)
+      '@ipab/app-sdk': 0.1.0
+      '@ipab/bundle': 0.1.0(supports-color@10.2.2)
+      '@ipab/mcp-apps-sdk': 0.1.0(supports-color@10.2.2)
       '@modelcontextprotocol/sdk': 1.32.2(supports-color@10.2.2)(zod@4.6.7)
       multiformats: 14.0.5
       zod: 4.6.7

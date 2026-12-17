@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>IPAB Slides Viewer</title>
+  </head>
+  <body>
+    <main id="slides-viewer">
+      <header class="slides-hud">
+        <div id="hud-content" class="slides-hud-content">
+          <div class="slides-heading">
+            <strong id="hud-title">Loading deck...</strong>
+            <span id="current-slide">0 slides</span>
+            <span id="session-state" role="status"></span>
+          </div>
+          <nav aria-label="Presentation">
+            <button
+              type="button"
+              id="btn-notes"
+              aria-controls="notes-panel"
+              aria-expanded="false"
+            >
+              Notes
+            </button>
+            <button
+              type="button"
+              id="btn-overview"
+              aria-pressed="false"
+              disabled
+            >
+              Overview
+            </button>
+          </nav>
+        </div>
+        <button
+          type="button"
+          id="btn-hud"
+          aria-controls="hud-content"
+          aria-expanded="true"
+          aria-label="Collapse HUD"
+        >
+          Hide
+        </button>
+      </header>
+      <div class="slides-workspace">
+        <div class="slides-main-column">
+          <div class="slides-stage-wrap">
+            <section id="empty-deck-view" hidden></section>
+            <div id="reveal-root" class="reveal">
+              <div id="slides-container" class="slides"></div>
+            </div>
+          </div>
+          <section
+            id="notes-panel"
+            class="notes-panel"
+            aria-label="Speaker notes"
+            hidden
+          >
+            <p id="notes"></p>
+          </section>
+        </div>
+      </div>
+      <p id="hud-status" class="hud-status" role="alert" hidden></p>
+    </main>
+    <script type="module" src="./src/frontend/main.ts"></script>
+  </body>
+</html>

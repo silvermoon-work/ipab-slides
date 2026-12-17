@@ -1,17 +1,19 @@
-import { createOpenSession } from "@ipab/open-sdk";
+import { createViewerSession, type ViewerSession } from "@ipab/viewer-sdk";
 import { parseSlideDeck } from "@ipab/slides-spec";
 import { describe, expect, it } from "vitest";
 import YAML from "yaml";
-import { slideDeckFormat, slidesApp, supportedTypes } from "../src/app.js";
+import { slideDeckCodec, slidesViewer, supportedTypes } from "../src/app.js";
 import {
   listTemplatesOutputSchema,
   MAX_TEXT_FILE_BYTES,
   mimeTypeForPath,
   readBoundedBytes,
   readDeckOutputSchema,
+  registerSlideResources,
   renderDeckOutputSchema,
   slideDeckDocumentSchema,
   slidesModel,
+  type SlidesWorkingModel,
 } from "../src/model.js";
 import {
   bytesStream,
@@ -23,25 +25,44 @@ import {
   DECK_PLAN_SENTINEL,
   SECTION_PLAN_SENTINEL,
   SLIDE_PLAN_SENTINEL,
+  readProjection,
 } from "./fixtures.js";
 
-describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
+async function apply(
+  session: ViewerSession<SlidesWorkingModel>,
+  name: string,
+  input: unknown,
+) {
+  return (await session.apply(name, input)).result.structuredContent;
+}
+
+async function query(
+  session: ViewerSession<SlidesWorkingModel>,
+  name: string,
+  input: unknown,
+) {
+  if (name === "render_deck")
+    return readProjection((args) => session.query(name, args));
+  return (await session.query(name, input)).structuredContent;
+}
+
+describe("slideDeckCodec, queries and operators", { tags: ["unit"] }, () => {
   it("declares slideDeckType automatically via supportedTypes", async () => {
-    const types = await supportedTypes(slidesApp);
+    const types = await supportedTypes(slidesViewer);
     expect(types).toHaveLength(1);
     expect(types[0]?.type.contentType).toBe("application/yaml");
   });
 
   it("loads deck + mounted templates and saves updated deck.yaml while preserving other files", async () => {
     const { storage, bundleCid, savedFiles } = createMemoryStorage();
-    const session = await createOpenSession({
-      app: slidesApp,
+    const session = await createViewerSession({
+      viewer: slidesViewer,
       bundleCid,
       storage,
     });
 
     const read = readDeckOutputSchema.parse(
-      await session.invoke("readDeck", {}),
+      await query(session, "read_deck", {}),
     );
     expect(read.deck.title).toBe("Quarterly Architecture Review");
     expect(read.templates.map((t) => t.alias)).toEqual([
@@ -50,21 +71,21 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     ]);
 
     const templates = listTemplatesOutputSchema.parse(
-      await session.invoke("listTemplates", {}),
+      await query(session, "list_templates", {}),
     );
     expect(templates.templates).toHaveLength(2);
     expect(templates.templates[1]?.whenToUse).toContain("cover slide");
 
     const rendered = renderDeckOutputSchema.parse(
-      await session.invoke("renderDeck", { revision: 3 }),
+      await query(session, "render_deck", {}),
     );
     expect(rendered.title).toBe("Quarterly Architecture Review");
-    expect(rendered.revision).toBe(3);
+    expect(rendered.revision).toBe(0);
     expect(rendered.slides).toHaveLength(2);
     expect(rendered.slides[0]?.sectionId).toBe("sec-intro");
     expect(rendered.slides[0]?.sectionTitle).toBe("Introduction");
     expect(rendered.sectionsHtml).toContain("Quarterly Architecture Review");
-    expect(rendered.sectionsHtml).toContain("assets/logo.svg");
+    expect(rendered.sectionsHtml).toContain("data:image/svg+xml;base64,");
     expect(rendered.sectionsHtml).not.toContain(DECK_PLAN_SENTINEL);
     expect(rendered.sectionsHtml).not.toContain(SECTION_PLAN_SENTINEL);
     expect(rendered.sectionsHtml).not.toContain(SLIDE_PLAN_SENTINEL);
@@ -72,7 +93,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     expect(rendered.themeCss).toContain("--slide-primary: #38bdf8");
 
     const updatedMeta = slideDeckDocumentSchema.parse(
-      await session.invoke("updateDeckMeta", {
+      await apply(session, "update_deck_meta", {
         title: "Updated Architecture Review",
         description: null,
         plan: "Updated deck plan",
@@ -91,7 +112,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
     // Clear plan, theme, and reveal via null; omit description to preserve
     const clearedMeta = slideDeckDocumentSchema.parse(
-      await session.invoke("updateDeckMeta", {
+      await apply(session, "update_deck_meta", {
         plan: null,
         theme: null,
         reveal: null,
@@ -105,7 +126,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
     // Upsert new slide at index 1 inside sec-intro
     const afterInsert = slideDeckDocumentSchema.parse(
-      await session.invoke("upsertSlide", {
+      await apply(session, "upsert_slide", {
         id: "highlights",
         sectionId: "sec-intro",
         template: "bullet-list",
@@ -123,7 +144,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
     // Update existing slide in place: omitting notes & plan preserves existing values
     const afterUpdate = slideDeckDocumentSchema.parse(
-      await session.invoke("upsertSlide", {
+      await apply(session, "upsert_slide", {
         id: "highlights",
         template: "bullet-list",
         data: { heading: "Key Highlights", items: ["Updated point"] },
@@ -138,7 +159,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
     // Move existing slide within same section via index and clear notes via null
     const afterMove = slideDeckDocumentSchema.parse(
-      await session.invoke("upsertSlide", {
+      await apply(session, "upsert_slide", {
         id: "highlights",
         template: "bullet-list",
         notes: null,
@@ -157,7 +178,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
     // Move existing slide across sections (sec-intro -> sec-deep-dive)
     const afterCrossMove = slideDeckDocumentSchema.parse(
-      await session.invoke("upsertSlide", {
+      await apply(session, "upsert_slide", {
         id: "highlights",
         sectionId: "sec-deep-dive",
         template: "bullet-list",
@@ -174,7 +195,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
     // Move slide back to sec-intro at index 0
     const afterMoveBack = slideDeckDocumentSchema.parse(
-      await session.invoke("upsertSlide", {
+      await apply(session, "upsert_slide", {
         id: "highlights",
         sectionId: "sec-intro",
         index: 0,
@@ -190,7 +211,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
     // Append new slide without index
     const afterAppend = slideDeckDocumentSchema.parse(
-      await session.invoke("upsertSlide", {
+      await apply(session, "upsert_slide", {
         id: "closing",
         sectionId: "sec-intro",
         template: "title-hero",
@@ -206,7 +227,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
     // Reorder slides within sec-intro
     const afterReorder = slideDeckDocumentSchema.parse(
-      await session.invoke("reorderSlides", {
+      await apply(session, "reorder_slides", {
         sectionId: "sec-intro",
         ids: ["closing", "cover", "highlights", "agenda"],
       }),
@@ -220,7 +241,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
     // Delete slide
     const afterDelete = slideDeckDocumentSchema.parse(
-      await session.invoke("deleteSlide", {
+      await apply(session, "delete_slide", {
         id: "highlights",
       }),
     );
@@ -231,7 +252,9 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     ]);
 
     // Save checkpoint and verify persisted deck.yaml + untouched templates/assets
-    const saved = await session.checkpoint();
+    const saved = await session.save();
+    if (saved.status === "conflict")
+      throw new Error("Unexpected save conflict");
     const persisted = savedFiles.get(saved.bundleCid)!;
     expect(persisted["templates/title-hero/index.mjs"]).toBeDefined();
     expect(persisted["assets/logo.svg"]).toBeDefined();
@@ -252,19 +275,19 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     const { storage, bundleCid, savedFiles } = createMemoryStorage(
       createSampleFiles(createEmptySectionsDeck()),
     );
-    const session = await createOpenSession({
-      app: slidesApp,
+    const session = await createViewerSession({
+      viewer: slidesViewer,
       bundleCid,
       storage,
     });
 
     // Progressive workflow: deck plan -> empty sections -> slides -> reorder -> persist
-    await session.invoke("updateDeckMeta", {
+    await apply(session, "update_deck_meta", {
       plan: "Progressive planning arc",
     });
 
     const s1 = slideDeckDocumentSchema.parse(
-      await session.invoke("upsertSection", {
+      await apply(session, "upsert_section", {
         id: "sec-closing",
         title: "Closing",
         description: "Wrap up",
@@ -275,7 +298,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     expect(s1.sections[0]?.slides).toEqual([]);
 
     const s2 = slideDeckDocumentSchema.parse(
-      await session.invoke("upsertSection", {
+      await apply(session, "upsert_section", {
         id: "sec-preface",
         title: "Preface",
         index: 0,
@@ -289,7 +312,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     expect(s2.sections[0]?.plan).toBeUndefined();
 
     const s3 = slideDeckDocumentSchema.parse(
-      await session.invoke("upsertSection", {
+      await apply(session, "upsert_section", {
         id: "sec-appendix",
         title: "Appendix",
         index: 999,
@@ -302,7 +325,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     ]);
 
     // Add slide to sec-closing then update sec-closing metadata without losing slides
-    await session.invoke("upsertSlide", {
+    await apply(session, "upsert_slide", {
       id: "final-slide",
       sectionId: "sec-closing",
       template: "title-hero",
@@ -311,7 +334,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     });
 
     const updatedSec = slideDeckDocumentSchema.parse(
-      await session.invoke("upsertSection", {
+      await apply(session, "upsert_section", {
         id: "sec-closing",
         title: "Closing Remarks",
       }),
@@ -324,7 +347,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
     // Clear description/plan via null and move section index
     const movedSec = slideDeckDocumentSchema.parse(
-      await session.invoke("upsertSection", {
+      await apply(session, "upsert_section", {
         id: "sec-closing",
         title: "Closing Remarks",
         description: null,
@@ -342,7 +365,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
     // Reorder sections
     const reorderedSec = slideDeckDocumentSchema.parse(
-      await session.invoke("reorderSections", {
+      await apply(session, "reorder_sections", {
         ids: ["sec-preface", "sec-closing", "sec-appendix"],
       }),
     );
@@ -354,7 +377,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
     // Delete empty section succeeds
     const afterEmptyDel = slideDeckDocumentSchema.parse(
-      await session.invoke("deleteSection", { id: "sec-appendix" }),
+      await apply(session, "delete_section", { id: "sec-appendix" }),
     );
     expect(afterEmptyDel.sections.map((s) => s.id)).toEqual([
       "sec-preface",
@@ -363,16 +386,16 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
     // Delete non-empty section refused without force: true
     await expect(
-      session.invoke("deleteSection", { id: "sec-closing" }),
+      apply(session, "delete_section", { id: "sec-closing" }),
     ).rejects.toThrow(/is not empty \(1 slides\); pass force: true/);
 
     await expect(
-      session.invoke("deleteSection", { id: "sec-closing", force: false }),
+      apply(session, "delete_section", { id: "sec-closing", force: false }),
     ).rejects.toThrow(/is not empty/);
 
     // Force delete succeeds
     const afterForceDel = slideDeckDocumentSchema.parse(
-      await session.invoke("deleteSection", {
+      await apply(session, "delete_section", {
         id: "sec-closing",
         force: true,
       }),
@@ -380,7 +403,9 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     expect(afterForceDel.sections.map((s) => s.id)).toEqual(["sec-preface"]);
 
     // Persist and reload
-    const saved = await session.checkpoint();
+    const saved = await session.save();
+    if (saved.status === "conflict")
+      throw new Error("Unexpected save conflict");
     const persisted = parseSlideDeck(
       YAML.parse(
         new TextDecoder().decode(savedFiles.get(saved.bundleCid)!["deck.yaml"]),
@@ -394,14 +419,14 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
 
   it("rejects invalid mutations without corrupting the model", async () => {
     const { storage, bundleCid } = createMemoryStorage();
-    const session = await createOpenSession({
-      app: slidesApp,
+    const session = await createViewerSession({
+      viewer: slidesViewer,
       bundleCid,
       storage,
     });
 
     await expect(
-      session.invoke("upsertSlide", {
+      apply(session, "upsert_slide", {
         id: "bad-tpl",
         sectionId: "sec-intro",
         template: "non-existent",
@@ -410,7 +435,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     ).rejects.toThrow(/not mounted/i);
 
     await expect(
-      session.invoke("upsertSlide", {
+      apply(session, "upsert_slide", {
         id: "bad-data",
         sectionId: "sec-intro",
         template: "title-hero",
@@ -419,7 +444,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     ).rejects.toThrow();
 
     await expect(
-      session.invoke("upsertSlide", {
+      apply(session, "upsert_slide", {
         id: "missing-sec-id",
         template: "title-hero",
         data: { headline: "No section" },
@@ -427,7 +452,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     ).rejects.toThrow(/sectionId is required/i);
 
     await expect(
-      session.invoke("upsertSlide", {
+      apply(session, "upsert_slide", {
         id: "ghost-sec-slide",
         sectionId: "ghost",
         template: "title-hero",
@@ -436,7 +461,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     ).rejects.toThrow(/Section "ghost" not found/);
 
     await expect(
-      session.invoke("upsertSlide", {
+      apply(session, "upsert_slide", {
         id: "cover",
         sectionId: "ghost",
         template: "title-hero",
@@ -445,55 +470,55 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
     ).rejects.toThrow(/Section "ghost" not found/);
 
     await expect(
-      session.invoke("deleteSlide", { id: "missing-slide" }),
+      apply(session, "delete_slide", { id: "missing-slide" }),
     ).rejects.toThrow(/not found/i);
 
     await expect(
-      session.invoke("deleteSection", { id: "missing-sec" }),
+      apply(session, "delete_section", { id: "missing-sec" }),
     ).rejects.toThrow(/Section "missing-sec" not found/);
 
     await expect(
-      session.invoke("reorderSections", { ids: ["sec-intro"] }),
+      apply(session, "reorder_sections", { ids: ["sec-intro"] }),
     ).rejects.toThrow(/exact permutation/i);
 
     await expect(
-      session.invoke("reorderSections", { ids: ["sec-intro", "sec-intro"] }),
+      apply(session, "reorder_sections", { ids: ["sec-intro", "sec-intro"] }),
     ).rejects.toThrow(/Duplicate section id/i);
 
     await expect(
-      session.invoke("reorderSections", { ids: ["sec-intro", "unknown"] }),
+      apply(session, "reorder_sections", { ids: ["sec-intro", "unknown"] }),
     ).rejects.toThrow(/Unknown section id/i);
 
     await expect(
-      session.invoke("reorderSlides", {
+      apply(session, "reorder_slides", {
         sectionId: "missing-sec",
         ids: ["cover"],
       }),
     ).rejects.toThrow(/Section "missing-sec" not found/);
 
     await expect(
-      session.invoke("reorderSlides", {
+      apply(session, "reorder_slides", {
         sectionId: "sec-intro",
         ids: ["cover"],
       }),
     ).rejects.toThrow(/exact permutation/i);
 
     await expect(
-      session.invoke("reorderSlides", {
+      apply(session, "reorder_slides", {
         sectionId: "sec-intro",
         ids: ["cover", "cover"],
       }),
     ).rejects.toThrow(/Duplicate slide id/i);
 
     await expect(
-      session.invoke("reorderSlides", {
+      apply(session, "reorder_slides", {
         sectionId: "sec-intro",
         ids: ["cover", "unknown"],
       }),
     ).rejects.toThrow(/Unknown slide id/i);
 
     const read = readDeckOutputSchema.parse(
-      await session.invoke("readDeck", {}),
+      await query(session, "read_deck", {}),
     );
     expect(read.deck.sections[0]?.slides.map((s) => s.id)).toEqual([
       "cover",
@@ -510,7 +535,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
         `version: 1\nid: title-hero\ntitle: Hero\ndescription: d\nwhenToUse: w\nruntime:\n  react: "^19"\nimplementation:\n  entry: "../escape.mjs"\nschema:\n  type: object\nexample: {}\n`,
       );
     const badBundle = await createMemoryBundle(badManifest);
-    await expect(slideDeckFormat.load(badBundle, {})).rejects.toThrow();
+    await expect(slideDeckCodec.load(badBundle, {})).rejects.toThrow();
 
     // Unsafe style path
     const badStyleFiles = createSampleFiles();
@@ -519,7 +544,7 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
         `version: 1\nid: title-hero\ntitle: Hero\ndescription: d\nwhenToUse: w\nruntime:\n  react: "^19"\nimplementation:\n  entry: index.mjs\n  styles:\n    - "../bad.css"\nschema:\n  type: object\nexample: {}\n`,
       );
     const badStyleBundle = await createMemoryBundle(badStyleFiles);
-    await expect(slideDeckFormat.load(badStyleBundle, {})).rejects.toThrow();
+    await expect(slideDeckCodec.load(badStyleBundle, {})).rejects.toThrow();
 
     // Missing template referenced by slide
     const deck = createSampleDeck();
@@ -534,53 +559,56 @@ describe("slideDeckFormat and shared actions", { tags: ["unit"] }, () => {
       ],
     });
     const missingTplBundle = await createMemoryBundle(missingTplFiles);
-    await expect(slideDeckFormat.load(missingTplBundle, {})).rejects.toThrow(
+    await expect(slideDeckCodec.load(missingTplBundle, {})).rejects.toThrow(
       /unmounted template/i,
     );
 
     // Oversized deck.yaml on save
     const validBundle = await createMemoryBundle(files);
     const loaded = slidesModel.parse(
-      await slideDeckFormat.load(validBundle, {}),
+      await slideDeckCodec.load(validBundle, {}),
     );
     const hugeDeck = {
       ...loaded.deck,
       description: "x".repeat(MAX_TEXT_FILE_BYTES + 100),
     };
-    await expect(
-      slideDeckFormat.save!(
+    expect(() =>
+      slideDeckCodec.save!(
         { ...loaded, deck: hugeDeck },
         { bundle: validBundle },
       ),
-    ).rejects.toThrow(/exceeds/i);
+    ).toThrow(/exceeds/i);
   });
 
   it("validates model parser, bounded reads, and MIME helpers", async () => {
     expect(() => slidesModel.parse(null)).toThrow(/must be an object/i);
     expect(() =>
-      slidesModel.parse({ deck: createSampleDeck(), templates: [] }),
-    ).toThrow(/templates must be an object/i);
+      registerSlideResources({ templates: [], assets: {} }),
+    ).toThrow();
     expect(() =>
-      slidesModel.parse({
-        deck: createSampleDeck(),
+      slidesModel.parse({ deck: createSampleDeck(), resourcesKey: "unknown" }),
+    ).toThrow(/Unknown slide resources/);
+    expect(() =>
+      registerSlideResources({
+        assets: {},
         templates: { "title-hero": null },
       }),
     ).toThrow(/Invalid mounted template/i);
     expect(() =>
-      slidesModel.parse({
-        deck: createSampleDeck(),
+      registerSlideResources({
+        assets: {},
         templates: { "title-hero": { alias: "other" } },
       }),
     ).toThrow(/alias mismatch/i);
     expect(() =>
-      slidesModel.parse({
-        deck: createSampleDeck(),
+      registerSlideResources({
+        assets: {},
         templates: { "title-hero": { alias: "title-hero", sourceCode: "" } },
       }),
     ).toThrow(/sourceCode must be non-empty/i);
     expect(() =>
-      slidesModel.parse({
-        deck: createSampleDeck(),
+      registerSlideResources({
+        assets: {},
         templates: {
           "title-hero": {
             alias: "title-hero",

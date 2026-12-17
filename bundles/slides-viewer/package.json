@@ -1,9 +1,9 @@
 {
-  "name": "@ipab/slides-app",
+  "name": "@ipab/slides-viewer",
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Open App Bundle for presenting and collaboratively editing self-contained slide-deck Bundles with reveal.js and MCP.",
+  "description": "Agent-editable, human-readonly slide-deck Viewer with reveal.js and bidirectional citations.",
   "license": "MIT",
   "engines": {
     "node": ">=22.20.0"
@@ -18,9 +18,8 @@
   },
   "dependencies": {
     "@ipab/bundle": "catalog:",
-    "@ipab/open-sdk": "catalog:",
     "@ipab/slides-spec": "workspace:*",
-    "@modelcontextprotocol/sdk": "catalog:",
+    "@ipab/viewer-sdk": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:",
     "reveal.js": "catalog:",

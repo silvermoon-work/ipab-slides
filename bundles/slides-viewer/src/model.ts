@@ -1,4 +1,5 @@
-import { defineModel } from "@ipab/open-sdk";
+import type { SchemaParser } from "@ipab/viewer-sdk";
+import { createHash } from "node:crypto";
 import {
   flattenDeckSlides,
   parseSlideDeck,
@@ -11,6 +12,8 @@ import {
   type SlideThemeTokens,
 } from "@ipab/slides-spec";
 import { z } from "zod";
+import { slideRevealConfigSchema } from "./view-state.js";
+export { renderDeckOutputSchema } from "./view-state.js";
 
 export const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_ASSET_FILE_BYTES = 4 * 1024 * 1024;
@@ -24,7 +27,23 @@ export interface MountedTemplateEntry {
 
 export interface SlidesWorkingModel {
   deck: SlideDeckDocument;
+  readonly resourcesKey: string;
+}
+
+interface SlideResources {
   readonly templates: Readonly<Record<string, MountedTemplateEntry>>;
+  readonly assets: Readonly<Record<string, string>>;
+}
+
+const resourceCache = new Map<string, SlideResources>();
+
+export function resourcesFor(
+  model: Readonly<SlidesWorkingModel>,
+): SlideResources {
+  const resources = resourceCache.get(model.resourcesKey);
+  if (!resources)
+    throw new Error("Unknown slide resources; load the Bundle first");
+  return resources;
 }
 
 export interface TemplateSummary {
@@ -51,20 +70,6 @@ export const slideThemePatchSchema = z
     fontHeading: z.string().min(1).optional(),
     fontBody: z.string().min(1).optional(),
     fontMono: z.string().min(1).optional(),
-  })
-  .strict();
-
-export const slideRevealConfigSchema = z
-  .object({
-    transition: z
-      .enum(["none", "fade", "slide", "convex", "concave", "zoom"])
-      .optional(),
-    controls: z.boolean().optional(),
-    progress: z.boolean().optional(),
-    slideNumber: z.boolean().optional(),
-    center: z.boolean().optional(),
-    width: z.number().int().positive().optional(),
-    height: z.number().int().positive().optional(),
   })
   .strict();
 
@@ -122,43 +127,6 @@ export const readDeckOutputSchema = z
 export const listTemplatesOutputSchema = z
   .object({
     templates: z.array(templateSummarySchema),
-  })
-  .strict();
-
-export const renderDeckInputSchema = z
-  .object({
-    revision: z.number().int().nonnegative().optional(),
-    assetMap: z.record(z.string(), z.string()).optional(),
-  })
-  .strict();
-
-export const renderedSlideSchema = z
-  .object({
-    id: z.string().min(1),
-    template: z.string().min(1),
-    sectionId: z.string().min(1),
-    sectionTitle: z.string().min(1),
-    html: z.string(),
-    notes: z.string().optional(),
-  })
-  .strict();
-
-export const templateStyleSchema = z
-  .object({
-    templateId: z.string().min(1),
-    css: z.string(),
-  })
-  .strict();
-
-export const renderDeckOutputSchema = z
-  .object({
-    title: z.string().min(1),
-    revision: z.number().int().nonnegative(),
-    reveal: slideRevealConfigSchema,
-    themeCss: z.string(),
-    templateStyles: z.array(templateStyleSchema).readonly(),
-    sectionsHtml: z.string(),
-    slides: z.array(renderedSlideSchema).readonly(),
   })
   .strict();
 
@@ -346,30 +314,45 @@ function parseMountedTemplateEntry(
   };
 }
 
-export const slidesModel = defineModel<SlidesWorkingModel>({
+export function registerSlideResources(value: unknown): string {
+  const record = z
+    .object({
+      templates: z.record(z.string(), z.unknown()),
+      assets: z.record(z.string(), z.string().startsWith("data:")),
+    })
+    .strict()
+    .parse(value);
+  const templates: Record<string, MountedTemplateEntry> = {};
+  for (const [alias, entry] of Object.entries(record.templates).sort(
+    ([a], [b]) => a.localeCompare(b),
+  )) {
+    templates[alias] = parseMountedTemplateEntry(alias, entry);
+  }
+  const assets = Object.fromEntries(
+    Object.entries(record.assets).sort(([a], [b]) => a.localeCompare(b)),
+  );
+  // Immutable attachments stay server-side; session_state carries only their content key.
+  const resourcesKey = createHash("sha256")
+    .update(JSON.stringify({ templates, assets }))
+    .digest("hex");
+  if (!resourceCache.has(resourcesKey))
+    resourceCache.set(resourcesKey, { templates, assets });
+  return resourcesKey;
+}
+
+export const slidesModel: SchemaParser<SlidesWorkingModel> = {
   parse(value: unknown): SlidesWorkingModel {
     if (!value || typeof value !== "object" || Array.isArray(value)) {
       throw new Error("Slides working model must be an object");
     }
     const record = value as Record<string, unknown>;
     const deck = parseSlideDeck(record.deck);
-    if (
-      !record.templates ||
-      typeof record.templates !== "object" ||
-      Array.isArray(record.templates)
-    ) {
-      throw new Error("Slides working model templates must be an object");
-    }
-    const templates: Record<string, MountedTemplateEntry> = {};
-    for (const [alias, entry] of Object.entries(
-      record.templates as Record<string, unknown>,
-    )) {
-      templates[alias] = parseMountedTemplateEntry(alias, entry);
-    }
-    validateDeckSlides(deck, templates);
-    return { deck, templates };
+    const resourcesKey = z.string().min(1).parse(record.resourcesKey);
+    const model = { deck, resourcesKey };
+    validateDeckSlides(deck, resourcesFor(model).templates);
+    return model;
   },
-});
+};
 
 export async function readBoundedBytes(
   stream: ReadableStream<Uint8Array>,

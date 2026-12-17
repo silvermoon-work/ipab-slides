@@ -1,7 +1,6 @@
-import type { OpenBundleReader } from "@ipab/open-sdk";
+import type { ViewerBundleReader } from "@ipab/viewer-sdk";
 import {
   createDefaultHostModules,
-  flattenDeckSlides,
   loadSlideTemplateFromSource,
   normalizeAssetPath,
   renderDeckSections,
@@ -14,6 +13,7 @@ import {
   MAX_ASSET_FILE_BYTES,
   mimeTypeForPath,
   readBoundedBytes,
+  resourcesFor,
   type SlidesWorkingModel,
 } from "./model.js";
 
@@ -64,12 +64,12 @@ export async function renderModelDeck(
   model: SlidesWorkingModel,
   options: {
     readonly revision?: number;
-    readonly assetMap?: Readonly<Record<string, string>>;
   } = {},
 ): Promise<RenderedDeckPayload> {
   const host = getHostModules();
+  const resources = resourcesFor(model);
   const loadedTemplates = new Map<string, LoadedSlideTemplate>();
-  for (const [alias, entry] of Object.entries(model.templates)) {
+  for (const [alias, entry] of Object.entries(resources.templates)) {
     const component = await loadCachedTemplateComponent(entry.sourceCode, host);
     loadedTemplates.set(alias, {
       manifest: entry.manifest,
@@ -78,10 +78,9 @@ export async function renderModelDeck(
     });
   }
 
-  const assetMap = options.assetMap ?? {};
   const resolveAsset = (rawPath: string): string => {
     const normalized = normalizeAssetPath(rawPath);
-    return assetMap[normalized] ?? normalized;
+    return resources.assets[normalized] ?? normalized;
   };
 
   const rendered = renderDeckSections({
@@ -102,28 +101,6 @@ export async function renderModelDeck(
   };
 }
 
-function collectCandidatePaths(value: unknown, out: Set<string>): void {
-  if (typeof value === "string") {
-    try {
-      out.add(normalizeAssetPath(value));
-    } catch {
-      // Non-path strings (URLs, sentences, etc.) are ignored.
-    }
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      collectCandidatePaths(item, out);
-    }
-    return;
-  }
-  if (value && typeof value === "object") {
-    for (const child of Object.values(value as Record<string, unknown>)) {
-      collectCandidatePaths(child, out);
-    }
-  }
-}
-
 export interface CachedAsset {
   readonly path: string;
   readonly mimeType: string;
@@ -132,7 +109,7 @@ export interface CachedAsset {
 }
 
 export async function readBundleAsset(
-  bundle: OpenBundleReader,
+  bundle: ViewerBundleReader,
   rawPath: string,
   cache: Map<string, CachedAsset>,
   signal?: AbortSignal,
@@ -161,26 +138,6 @@ export async function readBundleAsset(
   };
   cache.set(normalized, entry);
   return entry;
-}
-
-export async function resolveDeckAssets(
-  bundle: OpenBundleReader,
-  model: SlidesWorkingModel,
-  cache: Map<string, CachedAsset>,
-  signal?: AbortSignal,
-): Promise<Record<string, string>> {
-  const candidates = new Set<string>();
-  for (const { slide } of flattenDeckSlides(model.deck)) {
-    collectCandidatePaths(slide.data, candidates);
-  }
-  const bundleFileSet = new Set(bundle.files);
-  const assetMap: Record<string, string> = {};
-  for (const path of candidates) {
-    if (!bundleFileSet.has(path)) continue;
-    const loaded = await readBundleAsset(bundle, path, cache, signal);
-    assetMap[path] = loaded.dataUri;
-  }
-  return assetMap;
 }
 
 export function escapeHtml(value: string): string {

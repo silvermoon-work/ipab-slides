@@ -10,13 +10,11 @@ allowBuilds:
   esbuild: true
 
 catalog:
-  "@ipab/app-sdk": 0.1.0-rc.0
   "@ipab/bundle": 0.1.0-rc.13
   "@ipab/bundle-builder": 0.1.0-rc.13
   "@ipab/cli": 0.1.0-rc.21
   "@ipab/ipfs-store": 0.1.0-rc.9
-  "@ipab/mcp-apps-sdk": 0.1.0-rc.0
-  "@ipab/open-sdk": 0.1.0-rc.3
+  "@ipab/viewer-sdk": 0.2.0
   "@ipld/car": 5.4.6
   ajv: 8.20.0
   "@modelcontextprotocol/sdk": 1.32.2
@@ -47,12 +45,13 @@ catalog:
 minimumReleaseAgeExclude:
   - "@eslint/config-array@0.23.6"
   - eslint@10.15.0
-  - "@ipab/app-sdk@0.1.0-rc.0"
-  - "@ipab/bundle@0.1.0-rc.13"
+  - "@ipab/app-sdk@0.1.0"
+  - "@ipab/bundle@0.1.0-rc.13 || 0.1.0"
   - "@ipab/bundle-builder@0.1.0-rc.13"
   - "@ipab/cli@0.1.0-rc.21"
-  - "@ipab/ipfs-store@0.1.0-rc.9"
-  - "@ipab/mcp-apps-sdk@0.1.0-rc.0"
-  - "@ipab/open-sdk@0.1.0-rc.3"
+  - "@ipab/ipfs-store@0.1.0-rc.9 || 0.1.0"
+  - "@ipab/mcp-apps-sdk@0.1.0"
+  - "@ipab/viewer-sdk@0.2.0"
   - "@ipab/hub-protocol@0.1.0-rc.0"
   - "@ipab/web-app-sdk@0.1.0-rc.1"
+  - "@ipab/app-protocol@0.1.0"

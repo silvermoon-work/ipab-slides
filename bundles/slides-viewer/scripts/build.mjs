@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { prepareApp } from "@ipab/cli/devtools";
@@ -11,7 +11,9 @@ const cli = join(
   "dist",
   "main.js",
 );
-const work = await mkdtemp(join(root, ".ipab-slides-build-"));
+const distDir = join(root, "dist");
+await mkdir(distDir, { recursive: true });
+const work = await mkdtemp(join(distDir, ".ipab-slides-build-"));
 
 try {
   const definition = join(work, "definition.mjs");
@@ -24,12 +26,14 @@ try {
     format: "esm",
     target: "node22.20",
   });
-  const { slidesApp, supportedTypes } = await import(
+  const { slidesViewer, supportedTypes } = await import(
     pathToFileURL(definition).href
   );
   await prepareApp(root, {
     replace: true,
-    supportedTypes: (await supportedTypes(slidesApp)).map((item) => item.type),
+    supportedTypes: (await supportedTypes(slidesViewer)).map(
+      (item) => item.type,
+    ),
   });
   const result = spawnSync(
     process.execPath,

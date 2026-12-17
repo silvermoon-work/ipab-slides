@@ -1,5 +1,15 @@
 import { encodeSchema } from "@ipab/bundle/data";
-import type { OpenBundleReader, OpenStorage } from "@ipab/open-sdk";
+import {
+  createViewerMcpServer,
+  type ViewerBundleReader,
+  type ViewerSession,
+  type ViewerStorage,
+} from "@ipab/viewer-sdk";
+import { z } from "zod";
+import { slidesViewer } from "../src/app.js";
+import type { SlidesWorkingModel } from "../src/model.js";
+import { projectionPageSchema } from "../src/view-state.js";
+import type { CallToolResult } from "@ipab/viewer-sdk";
 import {
   SLIDE_DECK_PROTOCOL_VERSION,
   slideDeckType,
@@ -234,7 +244,7 @@ export function createSampleFiles(
 export async function createMemoryBundle(
   files: Record<string, Uint8Array> = createSampleFiles(),
   cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
-): Promise<OpenBundleReader> {
+): Promise<ViewerBundleReader> {
   const encoded = await encodeSchema(slideDeckType);
   return {
     cid,
@@ -260,12 +270,8 @@ export async function createMemoryBundle(
 export function createMemoryStorage(
   initialFiles: Record<string, Uint8Array> = createSampleFiles(),
 ): {
-  readonly storage: OpenStorage;
+  readonly storage: ViewerStorage;
   readonly bundleCid: string;
-  readonly checkpoints: {
-    readonly bundleCid: string;
-    readonly revision: number;
-  }[];
   readonly submitted: string[];
   readonly savedFiles: Map<string, Record<string, Uint8Array>>;
 } {
@@ -273,14 +279,10 @@ export function createMemoryStorage(
   const bundles = new Map<string, Record<string, Uint8Array>>([
     [baseCid, { ...initialFiles }],
   ]);
-  const checkpoints: {
-    readonly bundleCid: string;
-    readonly revision: number;
-  }[] = [];
   const submitted: string[] = [];
   let counter = 0;
 
-  const storage: OpenStorage = {
+  const storage: ViewerStorage = {
     async open(bundleCid) {
       const files = bundles.get(bundleCid);
       if (!files) throw new Error(`Unknown bundle CID: ${bundleCid}`);
@@ -294,10 +296,6 @@ export function createMemoryStorage(
       bundles.set(nextCid, { ...parent, ...files });
       return Promise.resolve(nextCid);
     },
-    checkpoint(bundleCid, { revision }) {
-      checkpoints.push({ bundleCid, revision });
-      return Promise.resolve();
-    },
     submit(bundleCid) {
       submitted.push(bundleCid);
       return Promise.resolve();
@@ -307,8 +305,98 @@ export function createMemoryStorage(
   return {
     storage,
     bundleCid: baseCid,
-    checkpoints,
     submitted,
     savedFiles: bundles,
   };
+}
+
+export async function connectViewer(
+  session: ViewerSession<SlidesWorkingModel>,
+) {
+  const server = createViewerMcpServer(slidesViewer, session, {
+    readAppAsset: (path) => {
+      if (path !== "resources/web/index.html")
+        throw new Error(`Unexpected asset ${path}`);
+      return Promise.resolve(
+        new TextEncoder().encode("<html>slides view</html>"),
+      );
+    },
+  });
+  type Transport = Parameters<typeof server.connect>[0];
+  const responses = new Map<number, (message: unknown) => void>();
+  const transport: Transport = {
+    start: () => Promise.resolve(),
+    close: () => Promise.resolve(),
+    send(message) {
+      if ("id" in message && typeof message.id === "number") {
+        responses.get(message.id)?.(message);
+      }
+
+      return Promise.resolve();
+    },
+  };
+  await server.connect(transport);
+  let id = 0;
+  async function request(method: string, params: Record<string, unknown> = {}) {
+    const requestId = ++id;
+    const response = new Promise<unknown>((resolve) => {
+      responses.set(requestId, resolve);
+    });
+    transport.onmessage?.({ jsonrpc: "2.0", id: requestId, method, params });
+    const message = z
+      .object({ result: z.unknown().optional(), error: z.unknown().optional() })
+      .parse(await response);
+    responses.delete(requestId);
+    if (message.error) throw new Error(JSON.stringify(message.error));
+    return message.result;
+  }
+  await request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: { extensions: { "io.modelcontextprotocol/ui": {} } },
+    clientInfo: { name: "slides-test", version: "0.0.0" },
+  });
+  transport.onmessage?.({
+    jsonrpc: "2.0",
+    method: "notifications/initialized",
+  });
+  return {
+    request,
+    async call(name: string, args: Record<string, unknown> = {}) {
+      return z
+        .object({
+          isError: z.boolean().optional(),
+          content: z.array(z.unknown()),
+          structuredContent: z.record(z.string(), z.unknown()).optional(),
+        })
+        .parse(await request("tools/call", { name, arguments: args }));
+    },
+    async close() {
+      await server.close();
+      await session.abort();
+    },
+  };
+}
+
+export async function readProjection(
+  call: (
+    input: Record<string, unknown>,
+  ) => Promise<Pick<CallToolResult, "isError" | "structuredContent">>,
+): Promise<Record<string, unknown>> {
+  const parts: string[] = [];
+  let input: Record<string, unknown> = {};
+  for (;;) {
+    const result = await call(input);
+    if (result.isError) throw new Error(JSON.stringify(result));
+    const page = projectionPageSchema.parse(result.structuredContent);
+    parts.push(page.json);
+    if (page.nextOffset === null)
+      return z
+        .record(z.string(), z.unknown())
+        .parse(JSON.parse(parts.join("")));
+    input = {
+      resultId: page.resultId,
+      revision: page.revision,
+      offset: page.nextOffset,
+    };
+  }
 }

@@ -1,9 +1,13 @@
 import {
-  defineAction,
-  defineEditor,
-  defineFormat,
-  defineOpenApp,
-} from "@ipab/open-sdk";
+  defineViewer,
+  type CallToolResult,
+  type ViewerCodec,
+  type ViewerOperator,
+  type ViewerQuery,
+  type ViewerQueryContext,
+} from "@ipab/viewer-sdk";
+import type { z } from "zod";
+import { randomUUID } from "node:crypto";
 import {
   discoverMountedTemplates,
   isSafeRelativePath,
@@ -27,12 +31,11 @@ import {
   MAX_TEXT_FILE_BYTES,
   readBoundedText,
   readDeckOutputSchema,
-  renderDeckInputSchema,
-  renderDeckOutputSchema,
+  registerSlideResources,
+  resourcesFor,
   reorderSectionsInputSchema,
   reorderSlidesInputSchema,
   resolveOptionalField,
-  slideDeckDocumentSchema,
   slidesModel,
   stripUndefinedReveal,
   stripUndefinedTheme,
@@ -41,18 +44,109 @@ import {
   upsertSlideInputSchema,
   validateDeckSlides,
   type MountedTemplateEntry,
+  type SlidesWorkingModel,
 } from "./model.js";
 import {
   getHostModules,
   loadCachedTemplateComponent,
   renderModelDeck,
+  readBundleAsset,
+  buildStandaloneHtml,
+  type CachedAsset,
 } from "./render.js";
+import {
+  projectionInputSchema,
+  slidesViewStateSchema,
+  type SlidesViewState,
+} from "./view-state.js";
 
-export { supportedTypes } from "@ipab/open-sdk";
+export { supportedTypes } from "@ipab/viewer-sdk";
 
-export const slideDeckFormat = defineFormat({
+export const SLIDES_VIEW_URI = "ui://ipab-slides/index.html";
+
+function toolData(value: object): CallToolResult {
+  return {
+    content: [{ type: "text", text: JSON.stringify(value) }],
+    structuredContent: { ...value },
+  };
+}
+
+function deckResult(
+  model: Readonly<SlidesWorkingModel>,
+  deck: SlideDeckDocument,
+) {
+  return { model: { ...model, deck }, result: toolData(deck) };
+}
+
+function pagedProjection(
+  description: string,
+  project: (
+    model: Readonly<SlidesWorkingModel>,
+    context: ViewerQueryContext,
+  ) => Promise<object>,
+): ViewerQuery<SlidesWorkingModel, z.infer<typeof projectionInputSchema>> {
+  const pending = new Map<
+    string,
+    { json: string; revision: number; sessionId: string | null }
+  >();
+  return {
+    description: `${description} Returns immutable JSON pages. Concatenate json; continue with resultId, revision and offset=nextOffset until null. Restart on expiry or revision changes.`,
+    input: projectionInputSchema,
+    viewUri: SLIDES_VIEW_URI,
+    async execute(model, input, context) {
+      const { revision, sessionId, signal } = context;
+      signal.throwIfAborted();
+      if (input.revision !== undefined && input.revision !== revision) {
+        throw new Error("Deck revision changed; restart the projection query");
+      }
+      const offset = input.offset ?? 0;
+      let resultId = input.resultId;
+      let json: string;
+      if (resultId !== undefined) {
+        if (input.revision === undefined)
+          throw new Error("Continuation queries require revision");
+        const result = pending.get(resultId);
+        if (
+          !result ||
+          result.revision !== revision ||
+          result.sessionId !== sessionId
+        ) {
+          throw new Error("Projection expired; restart the query");
+        }
+        json = result.json;
+      } else {
+        if (offset !== 0)
+          throw new Error("Continuation queries require resultId and revision");
+        json = JSON.stringify(await project(model, context));
+        signal.throwIfAborted();
+        resultId = randomUUID();
+        pending.set(resultId, { json, revision, sessionId });
+        if (pending.size > 4) pending.delete(pending.keys().next().value!);
+      }
+      if (offset >= json.length)
+        throw new Error("Projection offset is out of range");
+      // Leave room for JSON escaping and the MCP envelope in a 1 MiB IPC frame.
+      const end = Math.min(offset + 64 * 1024, json.length);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Deck projection at revision ${revision}, offset ${offset}.`,
+          },
+        ],
+        structuredContent: {
+          resultId,
+          revision,
+          json: json.slice(offset, end),
+          nextOffset: end < json.length ? end : null,
+        },
+      };
+    },
+  };
+}
+
+export const slideDeckCodec: ViewerCodec<SlidesWorkingModel> = {
   type: slideDeckType,
-  model: slidesModel,
   async load(bundle, { signal }) {
     signal?.throwIfAborted();
     const deckText = await readBoundedText(
@@ -66,10 +160,16 @@ export const slideDeckFormat = defineFormat({
     const aliases = discoverMountedTemplates(bundle.files);
     const host = getHostModules();
     const templates: Record<string, MountedTemplateEntry> = {};
+    const consumed = new Set([
+      bundle.manifest.entry,
+      bundle.manifest.type,
+      ".bundle.yaml",
+    ]);
 
     for (const alias of aliases) {
       signal?.throwIfAborted();
       const manifestPath = `templates/${alias}/template.yaml`;
+      consumed.add(manifestPath);
       const manifestText = await readBoundedText(
         await bundle.readFile(manifestPath, signal ? { signal } : {}),
         MAX_TEXT_FILE_BYTES,
@@ -84,6 +184,7 @@ export const slideDeckFormat = defineFormat({
         );
       }
       const entryPath = `templates/${alias}/${manifest.implementation.entry}`;
+      consumed.add(entryPath);
       const sourceCode = await readBoundedText(
         await bundle.readFile(entryPath, signal ? { signal } : {}),
         MAX_TEXT_FILE_BYTES,
@@ -99,6 +200,7 @@ export const slideDeckFormat = defineFormat({
           );
         }
         const stylePath = `templates/${alias}/${styleRel}`;
+        consumed.add(stylePath);
         const css = await readBoundedText(
           await bundle.readFile(stylePath, signal ? { signal } : {}),
           MAX_TEXT_FILE_BYTES,
@@ -119,11 +221,23 @@ export const slideDeckFormat = defineFormat({
     }
 
     validateDeckSlides(deck, templates);
-    return { deck, templates };
+    const assets: Record<string, string> = {};
+    const cache = new Map<string, CachedAsset>();
+    for (const path of bundle.files) {
+      if (consumed.has(path)) continue;
+      signal?.throwIfAborted();
+      assets[path] = (
+        await readBundleAsset(bundle, path, cache, signal)
+      ).dataUri;
+    }
+    return {
+      deck,
+      resourcesKey: registerSlideResources({ templates, assets }),
+    };
   },
   save(model, { bundle, signal }) {
     signal?.throwIfAborted();
-    validateDeckSlides(model.deck, model.templates);
+    validateDeckSlides(model.deck, resourcesFor(model).templates);
     const yaml = stringifySlideDeck(model.deck);
     const encoded = new TextEncoder().encode(yaml);
     if (encoded.byteLength > MAX_TEXT_FILE_BYTES) {
@@ -133,47 +247,61 @@ export const slideDeckFormat = defineFormat({
     }
     return { [bundle.manifest.entry]: encoded };
   },
-});
+};
 
-export const readDeck = defineAction({
-  kind: "read",
-  model: slidesModel,
+export const readDeck: ViewerQuery<SlidesWorkingModel, object> = {
+  description: "Read the deck, sections, plans and mounted template summaries.",
   input: emptyInputSchema,
-  output: readDeckOutputSchema,
-  run: ({ model }) => ({
-    deck: model.deck,
-    templates: listTemplateSummaries(model.templates),
-  }),
-});
+  viewUri: SLIDES_VIEW_URI,
+  execute: (model) =>
+    toolData(
+      readDeckOutputSchema.parse({
+        deck: model.deck,
+        templates: listTemplateSummaries(resourcesFor(model).templates),
+      }),
+    ),
+};
 
-export const renderDeck = defineAction({
-  kind: "read",
-  model: slidesModel,
-  input: renderDeckInputSchema,
-  output: renderDeckOutputSchema,
-  run: async ({ model, input }) =>
-    renderModelDeck(model, {
-      ...(input.revision !== undefined ? { revision: input.revision } : {}),
-      ...(input.assetMap !== undefined ? { assetMap: input.assetMap } : {}),
-    }),
-});
+export const renderDeck = pagedProjection(
+  "Render an isolated deck snapshot with inline assets.",
+  (model, { revision }) => renderModelDeck(model, { revision }),
+);
 
-export const listTemplates = defineAction({
-  kind: "read",
-  model: slidesModel,
+export const listTemplates: ViewerQuery<SlidesWorkingModel, object> = {
+  description:
+    "List mounted templates with JSON Schemas, examples and usage guidance.",
   input: emptyInputSchema,
-  output: listTemplatesOutputSchema,
-  run: ({ model }) => ({
-    templates: listTemplateSummaries(model.templates),
-  }),
-});
+  execute: (model) =>
+    toolData(
+      listTemplatesOutputSchema.parse({
+        templates: listTemplateSummaries(resourcesFor(model).templates),
+      }),
+    ),
+};
 
-export const updateDeckMeta = defineAction({
-  kind: "write",
-  model: slidesModel,
+export const exportHtml = pagedProjection(
+  "Export an offline standalone HTML presentation, excluding planning notes.",
+  async (model, { revision }) => {
+    const rendered = await renderModelDeck(model, { revision });
+    const slug = model.deck.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    return {
+      filename: `${slug || "slides-deck"}.html`,
+      html: buildStandaloneHtml(rendered),
+    };
+  },
+);
+
+export const updateDeckMeta: ViewerOperator<
+  SlidesWorkingModel,
+  z.infer<typeof updateDeckMetaInputSchema>
+> = {
+  description:
+    "Update deck metadata, theme or reveal config. Null clears optional fields. Use save to persist.",
   input: updateDeckMetaInputSchema,
-  output: slideDeckDocumentSchema,
-  run: ({ model, input }) => {
+  apply: (model, input) => {
     const current = model.deck;
     const nextTitle = input.title ?? current.title;
     const nextDescription = resolveOptionalField(
@@ -206,17 +334,18 @@ export const updateDeckMeta = defineAction({
       sections: current.sections,
     });
 
-    model.deck = nextDeck;
-    return nextDeck;
+    return deckResult(model, nextDeck);
   },
-});
+};
 
-export const upsertSection = defineAction({
-  kind: "write",
-  model: slidesModel,
+export const upsertSection: ViewerOperator<
+  SlidesWorkingModel,
+  z.infer<typeof upsertSectionInputSchema>
+> = {
+  description:
+    "Create or update a section, preserving slides and omitted optional fields.",
   input: upsertSectionInputSchema,
-  output: slideDeckDocumentSchema,
-  run: ({ model, input }) => {
+  apply: (model, input) => {
     const sections = [...model.deck.sections];
     const existingIndex = sections.findIndex(
       (section) => section.id === input.id,
@@ -258,17 +387,17 @@ export const upsertSection = defineAction({
       ...model.deck,
       sections,
     });
-    model.deck = nextDeck;
-    return nextDeck;
+    return deckResult(model, nextDeck);
   },
-});
+};
 
-export const deleteSection = defineAction({
-  kind: "write",
-  model: slidesModel,
+export const deleteSection: ViewerOperator<
+  SlidesWorkingModel,
+  z.infer<typeof deleteSectionInputSchema>
+> = {
+  description: "Delete a section. Non-empty sections require force: true.",
   input: deleteSectionInputSchema,
-  output: slideDeckDocumentSchema,
-  run: ({ model, input }) => {
+  apply: (model, input) => {
     const existing = model.deck.sections.find(
       (section) => section.id === input.id,
     );
@@ -287,17 +416,17 @@ export const deleteSection = defineAction({
       ...model.deck,
       sections,
     });
-    model.deck = nextDeck;
-    return nextDeck;
+    return deckResult(model, nextDeck);
   },
-});
+};
 
-export const reorderSections = defineAction({
-  kind: "write",
-  model: slidesModel,
+export const reorderSections: ViewerOperator<
+  SlidesWorkingModel,
+  z.infer<typeof reorderSectionsInputSchema>
+> = {
+  description: "Reorder sections using an exact permutation of section ids.",
   input: reorderSectionsInputSchema,
-  output: slideDeckDocumentSchema,
-  run: ({ model, input }) => {
+  apply: (model, input) => {
     const reordered = applyExactPermutation(
       model.deck.sections,
       input.ids,
@@ -307,18 +436,19 @@ export const reorderSections = defineAction({
       ...model.deck,
       sections: reordered,
     });
-    model.deck = nextDeck;
-    return nextDeck;
+    return deckResult(model, nextDeck);
   },
-});
+};
 
-export const upsertSlide = defineAction({
-  kind: "write",
-  model: slidesModel,
+export const upsertSlide: ViewerOperator<
+  SlidesWorkingModel,
+  z.infer<typeof upsertSlideInputSchema>
+> = {
+  description:
+    "Create, update or move a slide. New slides require sectionId. Omitted notes/plan are preserved; null clears them.",
   input: upsertSlideInputSchema,
-  output: slideDeckDocumentSchema,
-  run: ({ model, input }) => {
-    const template = model.templates[input.template];
+  apply: (model, input) => {
+    const template = resourcesFor(model).templates[input.template];
     if (!template) {
       throw new Error(`Template "${input.template}" is not mounted in bundle`);
     }
@@ -408,17 +538,17 @@ export const upsertSlide = defineAction({
       ...model.deck,
       sections,
     });
-    model.deck = nextDeck;
-    return nextDeck;
+    return deckResult(model, nextDeck);
   },
-});
+};
 
-export const deleteSlide = defineAction({
-  kind: "write",
-  model: slidesModel,
+export const deleteSlide: ViewerOperator<
+  SlidesWorkingModel,
+  z.infer<typeof deleteSlideInputSchema>
+> = {
+  description: "Delete a slide by its globally unique id.",
   input: deleteSlideInputSchema,
-  output: slideDeckDocumentSchema,
-  run: ({ model, input }) => {
+  apply: (model, input) => {
     const exists = model.deck.sections.some((section) =>
       section.slides.some((slide) => slide.id === input.id),
     );
@@ -433,17 +563,18 @@ export const deleteSlide = defineAction({
       ...model.deck,
       sections,
     });
-    model.deck = nextDeck;
-    return nextDeck;
+    return deckResult(model, nextDeck);
   },
-});
+};
 
-export const reorderSlides = defineAction({
-  kind: "write",
-  model: slidesModel,
+export const reorderSlides: ViewerOperator<
+  SlidesWorkingModel,
+  z.infer<typeof reorderSlidesInputSchema>
+> = {
+  description:
+    "Reorder slides in one section using an exact permutation of slide ids.",
   input: reorderSlidesInputSchema,
-  output: slideDeckDocumentSchema,
-  run: ({ model, input }) => {
+  apply: (model, input) => {
     const sectionIndex = model.deck.sections.findIndex(
       (section) => section.id === input.sectionId,
     );
@@ -463,27 +594,50 @@ export const reorderSlides = defineAction({
       ...model.deck,
       sections,
     });
-    model.deck = nextDeck;
-    return nextDeck;
+    return deckResult(model, nextDeck);
   },
-});
+};
 
-export const slidesEditor = defineEditor({
-  id: "slides",
+export const slidesViewer = defineViewer({
+  name: "ipab-slides-viewer",
+  version: "0.0.0",
   model: slidesModel,
-  formats: [slideDeckFormat],
-  actions: {
-    readDeck,
-    renderDeck,
-    listTemplates,
-    updateDeckMeta,
-    upsertSection,
-    deleteSection,
-    reorderSections,
-    upsertSlide,
-    deleteSlide,
-    reorderSlides,
+  codecs: [slideDeckCodec],
+  queries: {
+    read_deck: readDeck,
+    render_deck: renderDeck,
+    list_templates: listTemplates,
+    export_html: exportHtml,
+  },
+  operators: {
+    update_deck_meta: updateDeckMeta,
+    upsert_section: upsertSection,
+    delete_section: deleteSection,
+    reorder_sections: reorderSections,
+    upsert_slide: upsertSlide,
+    delete_slide: deleteSlide,
+    reorder_slides: reorderSlides,
+  },
+  views: [
+    {
+      name: "slides",
+      resourceUri: SLIDES_VIEW_URI,
+      assetRoot: "resources/web",
+      entry: "resources/web/index.html",
+    },
+  ],
+  viewState: {
+    schema: slidesViewStateSchema,
+    initial(model): SlidesViewState {
+      const firstSlide = model.deck.sections.flatMap(
+        (section) => section.slides,
+      )[0];
+      return {
+        slideIndex: 0,
+        slideId: firstSlide?.id ?? null,
+      };
+    },
+    description:
+      "Currently displayed slide in the presentation viewer (slideIndex and slideId). Updating viewState navigates the viewer without modifying the deck or dirty state.",
   },
 });
-
-export const slidesApp = defineOpenApp({ editors: [slidesEditor] });
