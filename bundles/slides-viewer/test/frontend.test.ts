@@ -542,6 +542,93 @@ describe("readonly Viewer view", { tags: ["unit"] }, () => {
 });
 
 describe("bidirectional citations", { tags: ["unit"] }, () => {
+  it.each(["fade", "none"] as const)(
+    "only mounts visible citation targets without losing references or leaving focus pulses (%s)",
+    async (transition) => {
+      const state = makeState();
+      state.model.deck = {
+        ...state.model.deck,
+        reveal: { transition },
+        sections: state.model.deck.sections.map((section, index) =>
+          index === 1
+            ? {
+                ...section,
+                slides: [
+                  ...section.slides,
+                  { id: "s3", template: "hero", data: {} },
+                ],
+              }
+            : section,
+        ),
+      };
+      const root = document.getElementById("reveal-root")!;
+      Object.defineProperties(root, {
+        offsetWidth: { value: 1280 },
+        offsetHeight: { value: 720 },
+      });
+      const reveal = new Reveal(root, {});
+      cleanups.push(
+        mountSlidesView(
+          document.getElementById("slides-viewer")!,
+          createRuntime(state).runtime,
+          { createReveal: () => reveal },
+        ),
+      );
+      await flush();
+      const selection = getSelection();
+      selection.setTargets([
+        { locator: "slide:s1/title:1", label: "First title" },
+        {
+          locator: "slide:s2/canvas",
+          label: "Second canvas",
+          region: { x: 0.1, y: 0.2, width: 0.5, height: 0.5 },
+        },
+        { locator: "slide:s3", label: "Third slide" },
+      ]);
+      selection.setExpanded(true);
+      const badges = () =>
+        [...shadow().querySelectorAll(".box-ref-badge")].map(
+          (element) => element.textContent,
+        );
+      expect(badges()).toEqual(["[1]"]);
+      expect(
+        document.querySelector("[data-ipab-target='slide:s3']"),
+      ).toBeNull();
+      shadow()
+        .querySelector<HTMLButtonElement>(
+          '[data-ref="3"] [data-action="focus"]',
+        )!
+        .click();
+      expect(reveal.getIndices().h).toBe(2);
+      expect(badges()).toEqual(["[3]"]);
+      expect(shadow().querySelector(".box-pulse")).not.toBeNull();
+      reveal.slide(0);
+      expect(badges()).toEqual(["[1]"]);
+      expect(shadow().querySelector(".box-pulse")).toBeNull();
+      expect(selection.getSnapshot().items.map((item) => item.ref)).toEqual([
+        1, 2, 3,
+      ]);
+      click("btn-overview");
+      expect(badges()).toEqual(["[1]", "[2]", "[3]"]);
+      document
+        .querySelector<HTMLElement>(
+          "#slides-container > section[data-slide-id='s2']",
+        )!
+        .click();
+      expect(reveal.isOverview()).toBe(false);
+      expect(badges()).toEqual(["[2]"]);
+      expect(selection.getSnapshot().items[1]?.region).toEqual({
+        x: 0.1,
+        y: 0.2,
+        width: 0.5,
+        height: 0.5,
+      });
+      expect(
+        document.querySelectorAll("#slides-container > section"),
+      ).toHaveLength(3);
+    },
+  );
+
   it("picks DOM targets, sends structured model context and survives slide switches", async () => {
     const app = mount();
     await flush();
@@ -567,6 +654,7 @@ describe("bidirectional citations", { tags: ["unit"] }, () => {
   it("handles Agent focus on other pages, numeric refs, regions and panel/picking directives", async () => {
     const app = mount();
     await flush();
+    app.api.slide(1);
     const scroll = vi.fn();
     const element = document.querySelector<HTMLElement>(
       "[data-ipab-target='slide:s2/canvas']",
@@ -574,6 +662,7 @@ describe("bidirectional citations", { tags: ["unit"] }, () => {
     element.scrollIntoView = scroll;
     let bounds = new DOMRect(100, 200, 800, 400);
     element.getBoundingClientRect = () => bounds;
+    app.api.slide(0);
     const initial = makeState();
     app.update({
       ...initial,

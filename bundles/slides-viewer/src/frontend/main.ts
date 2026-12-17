@@ -62,17 +62,21 @@ export function annotateSlides(container: HTMLElement): void {
   )) {
     const id = section.dataset.slideId!;
     const locator = `slide:${id}`;
-    target(section, locator, "slide", id);
-    const canvas = section.querySelector(".ipab-slide-canvas");
+    const content = container.ownerDocument.createElement("div");
+    content.className = "ipab-slide-content";
+    content.append(...section.childNodes);
+    section.append(content);
+    target(content, locator, "slide", id);
+    const canvas = content.querySelector(".ipab-slide-canvas");
     if (canvas) {
       target(canvas, `${locator}/canvas`, "canvas", `${id} canvas`);
-      section.setAttribute(
+      content.setAttribute(
         "data-ipab-excerpt",
         (canvas.textContent.trim() || id).slice(0, 240),
       );
     }
     const counts = new Map<string, number>();
-    for (const element of section.querySelectorAll(
+    for (const element of content.querySelectorAll(
       "h1, h2, h3, h4, p, li, blockquote, pre, table, img, svg, article, figure, ul, ol, div:not(.ipab-slide-canvas)",
     )) {
       if (element.closest("aside.notes")) continue;
@@ -99,7 +103,7 @@ export function annotateSlides(container: HTMLElement): void {
 
 function resolveSlideIndexForLocator(
   locator: string,
-  slides: HTMLElement,
+  targetSlides: ReadonlyMap<string, number>,
   view: DeckView | undefined,
 ): number {
   if (!view?.slides.length) return -1;
@@ -108,11 +112,7 @@ function resolveSlideIndexForLocator(
     const byId = view.slides.findIndex((slide) => slide.id === match[1]);
     if (byId >= 0) return byId;
   }
-  const element = [
-    ...slides.querySelectorAll<HTMLElement>("[data-ipab-target]"),
-  ].find((item) => item.dataset.ipabTarget === locator);
-  const id = element?.closest<HTMLElement>("[data-slide-id]")?.dataset.slideId;
-  return id ? view.slides.findIndex((slide) => slide.id === id) : -1;
+  return targetSlides.get(locator) ?? -1;
 }
 
 export function mountSlidesView(
@@ -153,7 +153,22 @@ export function mountSlidesView(
   let requestedKey = "";
   let lastViewStateSeq = -1;
   let lastSyncedViewState: SlidesViewState | undefined;
+  const targetSlides = new Map<string, number>();
+  let slideContents: readonly {
+    readonly section: HTMLElement;
+    readonly content: HTMLElement;
+  }[] = [];
 
+  const syncSlideContents = () => {
+    const overviewActive = reveal.isOverview();
+    for (const [index, { section, content }] of slideContents.entries()) {
+      if (overviewActive || index === activeIndex) {
+        if (content.parentElement !== section) section.append(content);
+      } else {
+        content.remove();
+      }
+    }
+  };
   const isSameViewState = (
     a: SlidesViewState | undefined,
     b: SlidesViewState,
@@ -177,6 +192,7 @@ export function mountSlidesView(
         slideId: slide?.id ?? null,
       });
     }
+    syncSlideContents();
     selection.syncDom();
   };
   const navigate = (index: number, report = true) => {
@@ -211,16 +227,18 @@ export function mountSlidesView(
         type: "dom",
         root: slides,
         onFocusTarget(locator) {
-          const index = resolveSlideIndexForLocator(locator, slides, view);
+          const index = resolveSlideIndexForLocator(
+            locator,
+            targetSlides,
+            view,
+          );
           if (index >= 0) {
             navigate(index);
           }
         },
         isTargetValid(locator) {
           if (!view) return true;
-          return [
-            ...slides.querySelectorAll<HTMLElement>("[data-ipab-target]"),
-          ].some((item) => item.dataset.ipabTarget === locator);
+          return targetSlides.has(locator);
         },
       },
       document,
@@ -334,6 +352,23 @@ export function mountSlidesView(
       view = next;
       slides.innerHTML = next.sectionsHtml;
       annotateSlides(slides);
+      targetSlides.clear();
+      slideContents = [
+        ...slides.querySelectorAll<HTMLElement>(
+          ":scope > section[data-slide-id]",
+        ),
+      ].map((section, index) => {
+        const content = section.querySelector<HTMLElement>(
+          ":scope > .ipab-slide-content",
+        )!;
+        for (const element of [
+          content,
+          ...content.querySelectorAll<HTMLElement>("[data-ipab-target]"),
+        ]) {
+          targetSlides.set(element.dataset.ipabTarget!, index);
+        }
+        return { section, content };
+      });
       for (const [id, css] of [
         ["ipab-theme-css", next.themeCss],
         [
@@ -397,6 +432,7 @@ export function mountSlidesView(
     syncNavigation();
   };
   const onLayout = () => {
+    syncSlideContents();
     selection.syncDom();
   };
   reveal.on("slidechanged", onSlideChanged);
@@ -424,6 +460,8 @@ export function mountSlidesView(
   };
   const syncOverview = () => {
     overview.setAttribute("aria-pressed", String(reveal.isOverview()));
+    syncSlideContents();
+    layout();
   };
   const toggleOverview = () => {
     if (view?.slides.length) reveal.toggleOverview();
@@ -452,6 +490,8 @@ export function mountSlidesView(
     reveal.off("overviewshown", syncOverview);
     reveal.off("overviewhidden", syncOverview);
     reveal.destroy();
+    slideContents = [];
+    targetSlides.clear();
     notesButton.removeEventListener("click", toggleNotes);
     hudButton.removeEventListener("click", toggleHud);
     overview.removeEventListener("click", toggleOverview);

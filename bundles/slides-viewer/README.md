@@ -79,6 +79,15 @@ Targets carry `data-ipab-target`, `data-ipab-label`, `data-ipab-kind` and
 coordinates are relative to the selected anchor's bounding box; `unit: "ratio"`
 (the default) scales with the viewport, while `"px"` uses CSS-pixel offsets.
 
+The App controls citation visibility by mounting only the current slide's
+content inside stable reveal.js slide shells. Overview mounts all slide
+contents; leaving it detaches noncurrent contents again. Detached DOM is kept in
+memory, while a complete locator index lets `isTargetValid` distinguish off-page
+targets from deleted targets. References, numbers and regions remain in the
+Citations panel across navigation, but hidden pages cannot produce overlay
+badges or stale focus pulses. Slide-level targets belong to the detachable
+content wrapper, not the permanent pagination shell.
+
 Agent `set_citations` directives support citation replacement/clearing,
 `panelOpen`, `picking`, string/numeric `focus` and `scroll`. Focus automatically
 navigates to a noncurrent slide, retaining reveal.js transitions;
