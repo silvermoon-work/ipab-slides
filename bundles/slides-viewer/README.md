@@ -1,7 +1,7 @@
 # `@ipab/slides-viewer`
 
 An Agent-editable, human-readonly presentation Viewer built with
-`@ipab/viewer-sdk@0.2.0`, reveal.js and the zero-port `ipab.mcp` channel.
+`@ipab/viewer-sdk@0.2.1`, reveal.js and the zero-port `ipab.mcp` channel.
 
 ## Backend
 
@@ -79,14 +79,17 @@ Targets carry `data-ipab-target`, `data-ipab-label`, `data-ipab-kind` and
 coordinates are relative to the selected anchor's bounding box; `unit: "ratio"`
 (the default) scales with the viewport, while `"px"` uses CSS-pixel offsets.
 
-The App controls citation visibility by mounting only the current slide's
-content inside stable reveal.js slide shells. Overview mounts all slide
-contents; leaving it detaches noncurrent contents again. Detached DOM is kept in
-memory, while a complete locator index lets `isTargetValid` distinguish off-page
-targets from deleted targets. References, numbers and regions remain in the
-Citations panel across navigation, but hidden pages cannot produce overlay
-badges or stale focus pulses. Slide-level targets belong to the detachable
-content wrapper, not the permanent pagination shell.
+All slides remain mounted inside reveal.js `<section>` elements so native slide
+transitions (`fade`, `slide`, `convex`, `concave`, `zoom`, `none`) run smoothly
+without detaching slide content. Citation overlay visibility is controlled via
+`mountViewerSelection`'s `isTargetVisible(locator, element)` predicate: in
+normal mode only targets on the active slide render highlight boxes and `[N]`
+badges, while in Overview mode all slides are visible. A complete locator index
+feeds `isTargetValid(locator)` so cross-slide references, numbers and regions
+remain in the Citations panel across navigation and are pruned only when targets
+are deleted. Clicking a citation row locates and navigates to its slide, and
+`hostContext.theme` updates are forwarded so the Citations UI follows the host
+theme automatically.
 
 Agent `set_citations` directives support citation replacement/clearing,
 `panelOpen`, `picking`, string/numeric `focus` and `scroll`. Focus automatically

@@ -62,21 +62,17 @@ export function annotateSlides(container: HTMLElement): void {
   )) {
     const id = section.dataset.slideId!;
     const locator = `slide:${id}`;
-    const content = container.ownerDocument.createElement("div");
-    content.className = "ipab-slide-content";
-    content.append(...section.childNodes);
-    section.append(content);
-    target(content, locator, "slide", id);
-    const canvas = content.querySelector(".ipab-slide-canvas");
+    target(section, locator, "slide", id);
+    const canvas = section.querySelector(".ipab-slide-canvas");
     if (canvas) {
       target(canvas, `${locator}/canvas`, "canvas", `${id} canvas`);
-      content.setAttribute(
+      section.setAttribute(
         "data-ipab-excerpt",
         (canvas.textContent.trim() || id).slice(0, 240),
       );
     }
     const counts = new Map<string, number>();
-    for (const element of content.querySelectorAll(
+    for (const element of section.querySelectorAll(
       "h1, h2, h3, h4, p, li, blockquote, pre, table, img, svg, article, figure, ul, ol, div:not(.ipab-slide-canvas)",
     )) {
       if (element.closest("aside.notes")) continue;
@@ -154,19 +150,16 @@ export function mountSlidesView(
   let lastViewStateSeq = -1;
   let lastSyncedViewState: SlidesViewState | undefined;
   const targetSlides = new Map<string, number>();
-  let slideContents: readonly {
-    readonly section: HTMLElement;
-    readonly content: HTMLElement;
-  }[] = [];
 
-  const syncSlideContents = () => {
-    const overviewActive = reveal.isOverview();
-    for (const [index, { section, content }] of slideContents.entries()) {
-      if (overviewActive || index === activeIndex) {
-        if (content.parentElement !== section) section.append(content);
-      } else {
-        content.remove();
-      }
+  const syncOverviewVisibility = () => {
+    if (!reveal.isOverview()) return;
+    // Reveal keeps hidden/aria-hidden on noncurrent thumbnails in Overview;
+    // clear them while Overview is active so viewer-sdk renders all overlays.
+    for (const section of slides.querySelectorAll<HTMLElement>(
+      ":scope > section[data-slide-id]",
+    )) {
+      section.removeAttribute("hidden");
+      section.removeAttribute("aria-hidden");
     }
   };
   const isSameViewState = (
@@ -192,7 +185,7 @@ export function mountSlidesView(
         slideId: slide?.id ?? null,
       });
     }
-    syncSlideContents();
+    syncOverviewVisibility();
     selection.syncDom();
   };
   const navigate = (index: number, report = true) => {
@@ -213,12 +206,17 @@ export function mountSlidesView(
           }
         );
       },
+      get hostContext() {
+        return runtime.hostContext;
+      },
       subscribe(listener) {
         selectionListeners.add(listener);
         return () => {
           selectionListeners.delete(listener);
         };
       },
+      subscribeHostContext: (listener) =>
+        runtime.subscribeHostContext(listener),
       scheduleModelContext: (params, config) =>
         runtime.scheduleModelContext(params, config),
     },
@@ -239,6 +237,14 @@ export function mountSlidesView(
         isTargetValid(locator) {
           if (!view) return true;
           return targetSlides.has(locator);
+        },
+        isTargetVisible(_locator, element) {
+          if (reveal.isOverview()) return true;
+          return (
+            activeId !== undefined &&
+            element.closest<HTMLElement>("section[data-slide-id]")?.dataset
+              .slideId === activeId
+          );
         },
       },
       document,
@@ -353,22 +359,16 @@ export function mountSlidesView(
       slides.innerHTML = next.sectionsHtml;
       annotateSlides(slides);
       targetSlides.clear();
-      slideContents = [
-        ...slides.querySelectorAll<HTMLElement>(
-          ":scope > section[data-slide-id]",
-        ),
-      ].map((section, index) => {
-        const content = section.querySelector<HTMLElement>(
-          ":scope > .ipab-slide-content",
-        )!;
+      for (const [index, section] of slides
+        .querySelectorAll<HTMLElement>(":scope > section[data-slide-id]")
+        .entries()) {
         for (const element of [
-          content,
-          ...content.querySelectorAll<HTMLElement>("[data-ipab-target]"),
+          section,
+          ...section.querySelectorAll<HTMLElement>("[data-ipab-target]"),
         ]) {
           targetSlides.set(element.dataset.ipabTarget!, index);
         }
-        return { section, content };
-      });
+      }
       for (const [id, css] of [
         ["ipab-theme-css", next.themeCss],
         [
@@ -432,7 +432,7 @@ export function mountSlidesView(
     syncNavigation();
   };
   const onLayout = () => {
-    syncSlideContents();
+    syncOverviewVisibility();
     selection.syncDom();
   };
   reveal.on("slidechanged", onSlideChanged);
@@ -460,7 +460,7 @@ export function mountSlidesView(
   };
   const syncOverview = () => {
     overview.setAttribute("aria-pressed", String(reveal.isOverview()));
-    syncSlideContents();
+    syncOverviewVisibility();
     layout();
   };
   const toggleOverview = () => {
@@ -490,7 +490,6 @@ export function mountSlidesView(
     reveal.off("overviewshown", syncOverview);
     reveal.off("overviewhidden", syncOverview);
     reveal.destroy();
-    slideContents = [];
     targetSlides.clear();
     notesButton.removeEventListener("click", toggleNotes);
     hudButton.removeEventListener("click", toggleHud);

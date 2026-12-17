@@ -117,9 +117,16 @@ function projectionResult(value: unknown, revision = 0) {
   };
 }
 
-function createRuntime(initial = makeState()) {
+function createRuntime(
+  initial = makeState(),
+  initialHostContext: { readonly theme?: string } = {},
+) {
   let state = initial;
+  let hostContext = initialHostContext;
   const listeners = new Set<(state: State) => void>();
+  const hostContextListeners = new Set<
+    (context: { readonly theme?: string }) => void
+  >();
   const query = vi.fn<ViewerRuntime<SlidesWorkingModel>["query"]>(() =>
     Promise.resolve(projectionResult(renderState(state), state.meta.revision)),
   );
@@ -143,14 +150,21 @@ function createRuntime(initial = makeState()) {
     get current() {
       return state;
     },
-    hostContext: {},
+    get hostContext() {
+      return hostContext;
+    },
     subscribe(listener) {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
       };
     },
-    subscribeHostContext: () => () => {},
+    subscribeHostContext(listener) {
+      hostContextListeners.add(listener);
+      return () => {
+        hostContextListeners.delete(listener);
+      };
+    },
     scheduleModelContext,
     setViewState,
     query,
@@ -169,6 +183,10 @@ function createRuntime(initial = makeState()) {
     update(next: State) {
       state = next;
       for (const listener of listeners) listener(next);
+    },
+    updateHostContext(next: { readonly theme?: string }) {
+      hostContext = next;
+      for (const listener of hostContextListeners) listener(next);
     },
   };
 }
@@ -543,7 +561,7 @@ describe("readonly Viewer view", { tags: ["unit"] }, () => {
 
 describe("bidirectional citations", { tags: ["unit"] }, () => {
   it.each(["fade", "none"] as const)(
-    "only mounts visible citation targets without losing references or leaving focus pulses (%s)",
+    "keeps all slides mounted for native transitions while filtering overlays via isTargetVisible (%s)",
     async (transition) => {
       const state = makeState();
       state.model.deck = {
@@ -590,14 +608,19 @@ describe("bidirectional citations", { tags: ["unit"] }, () => {
         [...shadow().querySelectorAll(".box-ref-badge")].map(
           (element) => element.textContent,
         );
-      expect(badges()).toEqual(["[1]"]);
+      // All slides remain mounted in Reveal DOM for smooth transitions,
+      // while hidden slides produce no overlay highlights or [N] badges.
       expect(
         document.querySelector("[data-ipab-target='slide:s3']"),
-      ).toBeNull();
+      ).not.toBeNull();
+      expect(
+        document.querySelector("[data-ipab-target='slide:s2/canvas']"),
+      ).not.toBeNull();
+      expect(badges()).toEqual(["[1]"]);
+      expect(shadow().querySelectorAll(".box-selected")).toHaveLength(1);
+      // Clicking the citation row locates and navigates to slide 3.
       shadow()
-        .querySelector<HTMLButtonElement>(
-          '[data-ref="3"] [data-action="focus"]',
-        )!
+        .querySelector<HTMLElement>('[data-ref="3"] .item-label')!
         .click();
       expect(reveal.getIndices().h).toBe(2);
       expect(badges()).toEqual(["[3]"]);
@@ -628,6 +651,16 @@ describe("bidirectional citations", { tags: ["unit"] }, () => {
       ).toHaveLength(3);
     },
   );
+
+  it("follows hostContext.theme initially and on live updates", async () => {
+    const runtime = createRuntime(makeState(), { theme: "dark" });
+    mount(runtime);
+    await flush();
+    const host = document.querySelector("[data-ipab-selection-host]")!;
+    expect(host.getAttribute("data-theme")).toBe("dark");
+    runtime.updateHostContext({ theme: "light" });
+    expect(host.getAttribute("data-theme")).toBe("light");
+  });
 
   it("picks DOM targets, sends structured model context and survives slide switches", async () => {
     const app = mount();
