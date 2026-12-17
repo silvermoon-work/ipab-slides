@@ -2,7 +2,7 @@ import { describe, expect, test, vi } from "vitest";
 import type { SlideTemplateManifest } from "@ipab/slides-spec";
 import {
   prepareTemplate,
-  prepareTemplateRuntime,
+  renderTemplatePreview,
 } from "../src/server/prepare.js";
 
 const SAMPLE_ENTRY = `export default function createTemplate({ React }) {
@@ -109,37 +109,20 @@ describe("slide-template server preparation", { tags: ["unit"] }, () => {
     ]);
   });
 
-  test("prepareTemplateRuntime dynamically renders valid payloads and reports validation/render errors", async () => {
-    const manifest = makeManifest();
+  test("surfaces example schema and template rendering failures", async () => {
     const context = makeContext({
       "template.mjs": SAMPLE_ENTRY,
       "style.css": SAMPLE_CSS,
     });
-
-    const runtime = await prepareTemplateRuntime(manifest, context);
-
-    const rendered = runtime.renderPayload({
-      heading: "Dynamic Heading",
-      subtitle: "Live preview",
-    });
-    expect(rendered.ok).toBe(true);
-    if (rendered.ok) {
-      expect(rendered.html).toContain("Dynamic Heading");
-      expect(rendered.html).toContain("Live preview");
-      expect(rendered.html).toContain('data-slide-id="preview"');
-    }
-
-    const invalid = runtime.renderPayload({ subtitle: "Missing heading" });
-    expect(invalid.ok).toBe(false);
-    if (!invalid.ok) {
-      expect(invalid.errors[0]).toContain("Invalid slide data");
-    }
-
-    const exploded = runtime.renderPayload({ heading: "THROW_ERROR" });
-    expect(exploded).toEqual({
-      ok: false,
-      errors: ["Template render exploded"],
-    });
+    await expect(
+      prepareTemplate(makeManifest({ example: {} }), context),
+    ).rejects.toThrow("Invalid slide data");
+    await expect(
+      prepareTemplate(
+        makeManifest({ example: { heading: "THROW_ERROR" } }),
+        context,
+      ),
+    ).rejects.toThrow("Template render exploded");
   });
 
   test("handles templates without optional styles", async () => {
@@ -213,5 +196,19 @@ describe("slide-template server preparation", { tags: ["unit"] }, () => {
       "Cancelled",
     );
     expect(context.readFile).not.toHaveBeenCalled();
+  });
+
+  test("renders JSON null data and cancels in-flight custom template loading", async () => {
+    const model = {
+      manifest: makeManifest({ schema: { type: ["object", "null"] } }),
+      entrySource: `export default ({React}) => ({data}) => React.createElement("p", null, JSON.stringify(data));`,
+    };
+    expect(
+      await renderTemplatePreview(model, null, new AbortController().signal),
+    ).toBe("<p>null</p>");
+    const controller = new AbortController();
+    const pending = renderTemplatePreview(model, null, controller.signal);
+    controller.abort(new Error("Cancelled preview"));
+    await expect(pending).rejects.toThrow("Cancelled preview");
   });
 });

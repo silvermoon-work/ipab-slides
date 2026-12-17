@@ -1,340 +1,402 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { afterEach, describe, expect, test, vi } from "vitest";
-import { stringify as stringifyYaml } from "yaml";
+import { describe, expect, test, vi } from "vitest";
+import { z } from "zod";
+import { encodeSchema } from "@ipab/bundle/data";
 import { slideDeckType, slideTemplateType } from "@ipab/slides-spec";
 import {
-  createAppAssetReader,
-  type StartMcpAppOptions,
-} from "@ipab/mcp-apps-sdk";
-import type * as McpAppModule from "@ipab/mcp-apps-sdk";
-import type { IpabAppContext } from "@ipab/app-sdk";
-
-const capturedCalls: StartMcpAppOptions[] = [];
-
-vi.mock("@ipab/mcp-apps-sdk", async (importOriginal) => {
-  const actual = await importOriginal<typeof McpAppModule>();
-  return {
-    ...actual,
-    startMcpApp: vi.fn((options: StartMcpAppOptions) => {
-      capturedCalls.push(options);
-      return Promise.resolve({ closed: Promise.resolve() });
-    }),
-  };
-});
-
+  createViewerMcpServer,
+  createViewerSession,
+  supportedTypes,
+  type ViewerStorage,
+} from "@ipab/viewer-sdk";
 import {
-  loadSlideTemplateBundle,
-  runSlideTemplateViewer,
+  slideTemplateCodec,
+  slideTemplateViewer,
+  TEMPLATE_VIEW_URI,
 } from "../src/server/runtime.js";
+import { INPUT_CID, NEXT_CID, makeBundle, manifest } from "./fixtures.js";
 
-const SAMPLE_BUNDLE_YAML = stringifyYaml({
-  title: "Hero Demo Template",
-  type: ".bundle-type.yaml",
-  entry: "template.yaml",
-});
-
-const SAMPLE_TYPE_YAML = stringifyYaml(slideTemplateType);
-
-const SAMPLE_TEMPLATE_YAML = stringifyYaml({
-  version: 1,
-  id: "hero-demo",
-  title: "Hero Demo",
-  description: "Demo hero slide template.",
-  whenToUse: "Use for opening slides.",
-  runtime: {
-    react: "^19.0.0",
-    modules: ["react"],
-  },
-  implementation: {
-    entry: "template.mjs",
-    styles: ["style.css"],
-  },
-  schema: {
-    type: "object",
-    additionalProperties: false,
-    required: ["heading"],
-    properties: {
-      heading: { type: "string", minLength: 1 },
-      note: { type: "string" },
-    },
-  },
-  example: {
-    heading: "Initial Title",
-    note: "Initial Note",
-  },
-});
-
-const SAMPLE_ENTRY_MJS = `export default function createTemplate({ React }) {
-  return function HeroDemo({ data, meta }) {
-    return React.createElement(
-      "div",
-      { className: "hero-demo", "data-slide-id": meta.slideId },
-      React.createElement("h1", null, data.heading),
-      data.note ? React.createElement("p", null, data.note) : null,
-    );
-  };
-}`;
-
-const SAMPLE_STYLE_CSS = `.hero-demo h1 { color: var(--slide-primary); }`;
-
-const SAMPLE_INDEX_HTML = `<!doctype html>
-<html>
-  <body>
-    <div id="ipab-viewer"><!--ipab-viewer--></div>
-    <!--ipab-viewer-state-->
-  </body>
-</html>`;
-
-function makeStream(text: string): ReadableStream<Uint8Array> {
-  const bytes = new TextEncoder().encode(text);
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(bytes);
-      controller.close();
-    },
+async function setup(pendingDraft = false) {
+  const bundle = await makeBundle();
+  const next = await makeBundle(NEXT_CID, {
+    ...manifest,
+    title: "Next Template",
   });
-}
-
-function makeWebAppContext(
-  filesByCid: Record<string, Record<string, string>>,
-  appCid = "bafy-app",
-): IpabAppContext {
-  return {
-    abiVersion: 1,
-    appCid,
-    capabilities: new Set(["ipab.mcp"]),
-    put: vi.fn(() => Promise.reject(new Error("Viewer does not write"))),
-    openChannel: vi.fn(() => Promise.reject(new Error("Mocked startMcpApp"))),
-    get: vi.fn((rootCid: string, path?: string) => {
-      const files = filesByCid[rootCid];
-      const value = path === undefined ? undefined : files?.[path];
-      if (value === undefined) {
-        return Promise.reject(new Error(`Missing ${rootCid}:${path}`));
-      }
-      return Promise.resolve({
-        type: "file" as const,
-        cid: rootCid,
-        content: makeStream(value),
-      });
-    }),
+  const save = vi.fn(() => Promise.reject(new Error("Read-only")));
+  const storage: ViewerStorage = {
+    open: vi.fn((cid: string) =>
+      Promise.resolve(cid === NEXT_CID ? next : bundle),
+    ),
+    save,
+    submit: vi.fn(() => Promise.resolve()),
+    getOpenDraft: () =>
+      Promise.resolve(
+        pendingDraft
+          ? {
+              baseCid: INPUT_CID,
+              draftCid: NEXT_CID,
+              remoteCid: INPUT_CID,
+              updatedAt: "2026-12-17T00:00:00Z",
+            }
+          : null,
+      ),
+    clearOpenDraft: vi.fn(() => Promise.resolve()),
   };
-}
-
-function renderFrontend(call: StartMcpAppOptions) {
-  return call.mcpApp.views[0]!.renderHtml({
-    readAppAsset: createAppAssetReader(call.context!),
-    signal: new AbortController().signal,
+  const session = await createViewerSession({
+    viewer: slideTemplateViewer,
+    bundleCid: INPUT_CID,
+    storage,
+    sessionId: "host-session",
   });
+  return { session, save };
 }
 
-function previewTool(call: StartMcpAppOptions) {
-  const tool = call.mcpApp.tools.find((item) => item.name === "renderPreview")!;
-  return {
-    async invoke(input: unknown, context: { signal: AbortSignal }) {
-      return (await tool.handler(tool.inputSchema.parse(input), context))
-        .structuredContent;
-    },
-  };
-}
-
-const tempDirs: string[] = [];
-
-function createTempTemplateFolder(): string {
-  const dir = mkdtempSync(join(process.cwd(), ".test-slide-template-"));
-  tempDirs.push(dir);
-  writeFileSync(join(dir, ".bundle.yaml"), SAMPLE_BUNDLE_YAML);
-  writeFileSync(join(dir, ".bundle-type.yaml"), SAMPLE_TYPE_YAML);
-  writeFileSync(join(dir, "template.yaml"), SAMPLE_TEMPLATE_YAML);
-  writeFileSync(join(dir, "template.mjs"), SAMPLE_ENTRY_MJS);
-  writeFileSync(join(dir, "style.css"), SAMPLE_STYLE_CSS);
-  return dir;
-}
-
-afterEach(() => {
-  capturedCalls.length = 0;
-  for (const dir of tempDirs.splice(0)) {
-    rmSync(dir, { recursive: true, force: true });
-  }
-  vi.clearAllMocks();
-});
-
-describe("slide-template viewer runtime", { tags: ["unit"] }, () => {
-  test("loads from contentCid, SSR-renders frontend, and serves renderPreview RPC", async () => {
-    const context = makeWebAppContext({
-      "bafy-app": {
-        "resources/web/index.html": SAMPLE_INDEX_HTML,
-      },
-      "bafy-template": {
-        ".bundle.yaml": SAMPLE_BUNDLE_YAML,
-        ".bundle-type.yaml": SAMPLE_TYPE_YAML,
-        "template.yaml": SAMPLE_TEMPLATE_YAML,
-        "template.mjs": SAMPLE_ENTRY_MJS,
-        "style.css": SAMPLE_STYLE_CSS,
-      },
-    });
-
-    await runSlideTemplateViewer({
-      context,
-      source: "bafy-template",
-      frontendRoot: "resources/web",
-    });
-
-    expect(capturedCalls).toHaveLength(1);
-    const call = capturedCalls[0]!;
-    expect(call.mcpApp.views[0]?.resourceUri).toBe(
-      "ui://ipab-slide-template/index.html",
-    );
-    expect(
-      call.mcpApp.tools.find((item) => item.name === "view_template")?.viewUri,
-    ).toBe("ui://ipab-slide-template/index.html");
-
-    // Verify SSR renderFrontend injects viewer HTML and escaped JSON state
-    const html = await renderFrontend(call);
-    expect(html).toContain("Hero Demo");
-    expect(html).toContain("Initial Title");
-    expect(html).toContain(
-      '<script id="ipab-viewer-state" type="application/json">',
-    );
-    expect(html).not.toContain("<!--ipab-viewer-->");
-    expect(html).not.toContain("<!--ipab-viewer-state-->");
-
-    // Verify renderPreview RPC handler with valid payload, invalid JSON, and invalid schema
-    const renderPreview = previewTool(call);
-    const rpcCall = {
-      signal: new AbortController().signal,
-      emit: vi.fn(),
-    };
-
-    const valid = await renderPreview.invoke(
+describe("read-only Viewer definition and Codec", { tags: ["unit"] }, () => {
+  test("loads a serializable model and exposes metadata, preview and view queries", async () => {
+    const { session, save } = await setup();
+    expect(await supportedTypes(slideTemplateViewer)).toEqual([
       {
-        payloadText: JSON.stringify({
-          heading: "Updated Live",
-          note: "From RPC",
+        type: slideTemplateType,
+        typeCid: (await encodeSchema(slideTemplateType)).cid.toString(),
+      },
+    ]);
+    expect(session.state().model.exampleHtml).toContain("<h1>Hello World</h1>");
+    expect(session.state().meta).toMatchObject({
+      revision: 0,
+      dirty: false,
+      confirmedCid: INPUT_CID,
+      readOnly: true,
+    });
+    expect(slideTemplateCodec).not.toHaveProperty("save");
+    for (const name of ["view_template", "template_metadata"]) {
+      expect(await session.query(name, {})).toMatchObject({
+        structuredContent: { template: manifest },
+      });
+    }
+    expect(await session.query("template_preview", {})).toMatchObject({
+      structuredContent: {
+        html: "<h1>Hello World</h1>",
+        templateCss: ".hero { color: red; }",
+        lightThemeCss: expect.stringContaining("--slide-bg:") as unknown,
+        darkThemeCss: expect.stringContaining("--slide-bg:") as unknown,
+      },
+    });
+    await expect(
+      session.query("template_metadata", { invalid: true }),
+    ).rejects.toThrow();
+    expect(save).not.toHaveBeenCalled();
+    await session.close();
+  });
+
+  test("rejects malformed, oversized and aborted content", async () => {
+    const bundle = await makeBundle(INPUT_CID, { ...manifest, id: "BAD ID" });
+    await expect(slideTemplateCodec.load(bundle, {})).rejects.toThrow();
+    const big = await makeBundle(INPUT_CID, manifest, {
+      "template.yaml": " ".repeat(1024 * 1024 + 1),
+    });
+    await expect(slideTemplateCodec.load(big, {})).rejects.toThrow();
+    const controller = new AbortController();
+    controller.abort(new Error("Cancelled"));
+    await expect(
+      slideTemplateCodec.load(await makeBundle(), {
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("Cancelled");
+    const largeModel = await makeBundle(INPUT_CID, manifest, {
+      "template.mjs": `export default ({React}) => () => React.createElement("p", null, "x".repeat(7 * 1024 * 1024));`,
+    });
+    await expect(slideTemplateCodec.load(largeModel, {})).rejects.toThrow(
+      "Preview HTML exceeds 1 MiB",
+    );
+    const largeSource = await makeBundle(INPUT_CID, manifest, {
+      "style.css": `/*${"x".repeat(512 * 1024 - 4)}*/`,
+      "template.mjs": `/*${"x".repeat(600 * 1024)}*/ export default ({React}) => () => React.createElement("h1", null, "Small");`,
+    });
+    await expect(slideTemplateCodec.load(largeSource, {})).rejects.toThrow(
+      "Viewer state exceeds 1 MiB",
+    );
+  });
+
+  test("validates and renders temporary data without changing model, revision or confirmed CID", async () => {
+    const { session, save } = await setup();
+    const before = session.state();
+    const data = { heading: "<Long & custom heading>".repeat(10) };
+    expect(await session.query("template_preview", { data })).toMatchObject({
+      structuredContent: {
+        html: `<h1>${"&lt;Long &amp; custom heading&gt;".repeat(10)}</h1>`,
+      },
+    });
+    await expect(
+      session.query("template_preview", { data: {} }),
+    ).rejects.toThrow("Invalid slide data");
+    await expect(
+      session.query("template_preview", {
+        data: { heading: "x".repeat(64 * 1024) },
+      }),
+    ).rejects.toThrow("64 KiB");
+    const exactData = "é".repeat((64 * 1024 - 2) / 2);
+    expect(new TextEncoder().encode(JSON.stringify(exactData))).toHaveLength(
+      64 * 1024,
+    );
+    session.setViewState({
+      theme: "light",
+      sourceOpen: false,
+      preview: { data: exactData },
+    });
+    expect(() =>
+      session.setViewState({
+        theme: "light",
+        sourceOpen: false,
+        preview: { data: `${exactData}é` },
+      }),
+    ).toThrow("64 KiB");
+    session.setViewState({
+      theme: "dark",
+      sourceOpen: true,
+      preview: { data },
+    });
+    expect(session.state()).toMatchObject({
+      model: before.model,
+      meta: {
+        revision: 0,
+        dirty: false,
+        confirmedCid: INPUT_CID,
+        viewState: { preview: { data } },
+      },
+    });
+    await session.loadBundle(NEXT_CID);
+    expect(session.state().meta.viewState).toEqual({
+      theme: "light",
+      sourceOpen: false,
+      preview: null,
+    });
+    expect(save).not.toHaveBeenCalled();
+    await session.close();
+  });
+
+  test("rejects a different exact Bundle type before decoding", async () => {
+    const bundle = await makeBundle();
+    const typeCid = (await encodeSchema(slideDeckType)).cid.toString();
+    await expect(
+      createViewerSession({
+        viewer: slideTemplateViewer,
+        bundleCid: INPUT_CID,
+        storage: {
+          open: () =>
+            Promise.resolve({
+              ...bundle,
+              type: slideDeckType,
+              typeCid,
+            }),
+          save: () => Promise.reject(new Error("Read-only")),
+          submit: () => Promise.resolve(),
+        },
+      }),
+    ).rejects.toThrow("Unsupported exact type");
+  });
+});
+
+describe("Viewer MCP integration", { tags: ["mock"] }, () => {
+  test("advertises only read-only queries and SDK tools, serves the view and live-syncs Bundle/citations", async () => {
+    const { session, save } = await setup(true);
+    const readAppAsset = vi.fn(() =>
+      Promise.resolve(
+        new TextEncoder().encode(
+          '<!doctype html><html><body><div id="ipab-viewer"></div></body></html>',
+        ),
+      ),
+    );
+    const server = createViewerMcpServer(slideTemplateViewer, session, {
+      readAppAsset,
+    });
+    type Transport = Parameters<typeof server.connect>[0];
+    const messages: Parameters<Transport["send"]>[0][] = [];
+    const transport: Transport = {
+      start: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+      send: (message) => {
+        messages.push(message);
+        return Promise.resolve();
+      },
+    };
+    let id = 0;
+    async function request(
+      method: string,
+      params: Record<string, unknown> = {},
+    ) {
+      const requestId = ++id;
+      transport.onmessage!({ jsonrpc: "2.0", id: requestId, method, params });
+      await vi.waitFor(() => {
+        expect(
+          messages.some(
+            (message) => "id" in message && message.id === requestId,
+          ),
+        ).toBe(true);
+      });
+      const response = messages.find(
+        (message) => "id" in message && message.id === requestId,
+      )!;
+      if (!("result" in response)) throw new Error(JSON.stringify(response));
+      return response.result;
+    }
+    await server.connect(transport);
+    try {
+      await request("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: { extensions: { "io.modelcontextprotocol/ui": {} } },
+        clientInfo: { name: "test", version: "1" },
+      });
+      const list = await request("tools/list");
+      const { tools } = z
+        .object({
+          tools: z.array(z.looseObject({ name: z.string() })),
+        })
+        .parse(list);
+      expect(tools.find(({ name }) => name === "view_template")).toMatchObject({
+        annotations: { readOnlyHint: true },
+        _meta: {
+          ui: { resourceUri: TEMPLATE_VIEW_URI, visibility: ["model", "app"] },
+        },
+      });
+      expect(tools.find(({ name }) => name === "load_bundle")).toMatchObject({
+        inputSchema: { properties: { force: { type: "boolean" } } },
+      });
+      expect(tools.find(({ name }) => name === "set_citations")).toMatchObject({
+        _meta: { ui: { visibility: ["model"] } },
+      });
+      expect(tools.some(({ name }) => name === "get_view_state")).toBe(true);
+      expect(tools.some(({ name }) => name === "set_view_state")).toBe(true);
+      expect(
+        await request("tools/call", {
+          name: "get_view_state",
+          arguments: {},
         }),
-      },
-      rpcCall,
-    );
-    expect(valid).toEqual({
-      ok: true,
-      html: '<div class="hero-demo" data-slide-id="preview"><h1>Updated Live</h1><p>From RPC</p></div>',
-    });
-
-    const invalidJson = await renderPreview.invoke(
-      { payloadText: "{bad-json" },
-      rpcCall,
-    );
-    expect(invalidJson).toEqual({
-      ok: false,
-      errors: [expect.stringContaining("Invalid JSON:")],
-    });
-
-    const invalidSchema = await renderPreview.invoke(
-      { payloadText: JSON.stringify({ note: "Missing heading" }) },
-      rpcCall,
-    );
-    expect(invalidSchema).toEqual({
-      ok: false,
-      errors: [expect.stringContaining("Invalid slide data")],
-    });
-
-    await expect(renderPreview.invoke({ wrong: 123 }, rpcCall)).rejects.toThrow(
-      "payloadText",
-    );
-  });
-
-  test("loads from local folder via source auto-detection and validates bundle type", async () => {
-    const dir = createTempTemplateFolder();
-    const context = makeWebAppContext({
-      "bafy-app": {
-        "resources/web/index.html": SAMPLE_INDEX_HTML,
-      },
-    });
-
-    await runSlideTemplateViewer({
-      context,
-      source: dir,
-    });
-
-    expect(capturedCalls).toHaveLength(1);
-    const html = await renderFrontend(capturedCalls[0]!);
-    expect(html).toContain("Initial Title");
-  });
-
-  test("rejects mismatched bundle types, conflicting options, and bad markers", async () => {
-    const wrongTypeContext = makeWebAppContext({
-      "bafy-app": {
-        "resources/web/index.html": "<html><body>missing markers</body></html>",
-      },
-      "bafy-wrong": {
-        ".bundle.yaml": SAMPLE_BUNDLE_YAML,
-        ".bundle-type.yaml": stringifyYaml(slideDeckType),
-        "template.yaml": SAMPLE_TEMPLATE_YAML,
-      },
-      "bafy-template": {
-        ".bundle.yaml": SAMPLE_BUNDLE_YAML,
-        ".bundle-type.yaml": SAMPLE_TYPE_YAML,
-        "template.yaml": SAMPLE_TEMPLATE_YAML,
-        "template.mjs": SAMPLE_ENTRY_MJS,
-        "style.css": SAMPLE_STYLE_CSS,
-      },
-    });
-
-    await expect(
-      loadSlideTemplateBundle(
-        { context: wrongTypeContext, contentCid: "bafy-wrong" },
-        new AbortController().signal,
-      ),
-    ).rejects.toThrow("Content Bundle type does not match slide-template");
-
-    await expect(
-      loadSlideTemplateBundle(
-        { context: wrongTypeContext },
-        new AbortController().signal,
-      ),
-    ).rejects.toThrow("Provide exactly one Content Bundle CID or local folder");
-
-    await expect(
-      runSlideTemplateViewer({
-        context: wrongTypeContext,
-        source: "bafy-template",
-        contentCid: "bafy-template",
-      }),
-    ).rejects.toThrow(
-      "Viewer source cannot be combined with folder or contentCid",
-    );
-
-    await runSlideTemplateViewer({
-      context: wrongTypeContext,
-      contentCid: "bafy-template",
-    });
-    await expect(renderFrontend(capturedCalls[0]!)).rejects.toThrow(
-      "Frontend requires exactly one viewer and state marker",
-    );
-
-    await expect(
-      runSlideTemplateViewer({
-        context: wrongTypeContext,
-        source: "",
-      }),
-    ).rejects.toThrow("Viewer source must contain 1..4096 characters");
-
-    const dir = createTempTemplateFolder();
-    const regularFile = join(dir, "template.yaml");
-    await expect(
-      runSlideTemplateViewer({
-        context: wrongTypeContext,
-        source: regularFile,
-      }),
-    ).rejects.toThrow("Viewer source exists but is not a directory");
-
-    await expect(
-      loadSlideTemplateBundle(
-        { context: wrongTypeContext, folder: regularFile },
-        new AbortController().signal,
-      ),
-    ).rejects.toThrow(
-      "Viewer folder must be a real directory, not a symbolic link",
-    );
+      ).toMatchObject({
+        structuredContent: {
+          viewState: { theme: "light", sourceOpen: false, preview: null },
+        },
+      });
+      expect(
+        await request("tools/call", {
+          name: "set_view_state",
+          arguments: {
+            state: {
+              theme: "dark",
+              sourceOpen: true,
+              preview: { data: { heading: "Try a longer heading" } },
+            },
+          },
+        }),
+      ).toMatchObject({
+        structuredContent: {
+          viewState: {
+            theme: "dark",
+            sourceOpen: true,
+            preview: { data: { heading: "Try a longer heading" } },
+          },
+        },
+      });
+      expect(session.revision).toBe(0);
+      expect(session.dirty).toBe(false);
+      expect(
+        await request("tools/call", {
+          name: "template_preview",
+          arguments: { data: { heading: "Temporary" } },
+        }),
+      ).toMatchObject({ structuredContent: { html: "<h1>Temporary</h1>" } });
+      expect(
+        await request("tools/call", {
+          name: "template_preview",
+          arguments: { data: {} },
+        }),
+      ).toMatchObject({ isError: true });
+      expect(
+        await request("tools/call", {
+          name: "set_view_state",
+          arguments: {
+            state: {
+              theme: "dark",
+              sourceOpen: true,
+              preview: { data: "x".repeat(64 * 1024 + 1) },
+            },
+          },
+        }),
+      ).toMatchObject({ isError: true });
+      expect(tools.some(({ name }) => name === "session_state")).toBe(true);
+      expect(JSON.stringify(list)).not.toContain('"name":"save"');
+      expect(
+        await request("tools/call", {
+          name: "template_metadata",
+          arguments: {},
+        }),
+      ).toMatchObject({ structuredContent: { template: manifest } });
+      expect(
+        await request("resources/read", { uri: TEMPLATE_VIEW_URI }),
+      ).toMatchObject({
+        contents: [
+          expect.objectContaining({
+            text: expect.stringContaining('id="ipab-viewer"') as unknown,
+          }) as unknown,
+        ],
+      });
+      expect(readAppAsset).toHaveBeenCalledWith(
+        "resources/web/index.html",
+        expect.anything(),
+      );
+      const region = { x: 0.1, y: 0.2, width: 0.3, height: 0.4, unit: "ratio" };
+      expect(
+        await request("tools/call", {
+          name: "set_citations",
+          arguments: {
+            citations: [{ locator: "template/preview", ref: 2, region }],
+            focus: 2,
+            panelOpen: true,
+            picking: true,
+          },
+        }),
+      ).toMatchObject({
+        structuredContent: {
+          revision: 0,
+          citations: {
+            panelOpen: true,
+            picking: true,
+            focus: 2,
+            citations: [{ locator: "template/preview", ref: 2, region }],
+          },
+        },
+      });
+      expect(session.state().meta.dirty).toBe(false);
+      expect(
+        await request("tools/call", {
+          name: "load_bundle",
+          arguments: { bundleCid: NEXT_CID },
+        }),
+      ).toMatchObject({ isError: true });
+      expect(
+        await request("tools/call", {
+          name: "load_bundle",
+          arguments: { bundleCid: NEXT_CID, force: true },
+        }),
+      ).toMatchObject({
+        structuredContent: {
+          model: { manifest: { title: "Next Template" } },
+          meta: {
+            revision: 1,
+            confirmedCid: NEXT_CID,
+            dirty: false,
+            readOnly: true,
+            viewState: { theme: "light", sourceOpen: false, preview: null },
+          },
+        },
+      });
+      expect(
+        await request("tools/call", { name: "session_state", arguments: {} }),
+      ).toMatchObject({
+        structuredContent: { meta: { revision: 1, confirmedCid: NEXT_CID } },
+      });
+      expect(save).not.toHaveBeenCalled();
+    } finally {
+      await server.close();
+      await session.close();
+    }
   });
 });

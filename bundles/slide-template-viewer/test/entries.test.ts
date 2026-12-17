@@ -1,511 +1,897 @@
 // @vitest-environment jsdom
-import { act, createElement } from "react";
-import { renderToString } from "react-dom/server";
+import { act } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
-  connectMcpAppView,
-  type McpAppModelContextParams,
-  type McpAppViewClient,
-} from "@ipab/mcp-apps-sdk/view";
-import { runSlideTemplateViewer } from "../src/server/runtime.js";
+  bootViewer,
+  type ViewerRuntime,
+  type ViewerSessionState,
+} from "@ipab/viewer-sdk/view";
+import { runViewer } from "@ipab/viewer-sdk";
+import type * as ViewerSdk from "@ipab/viewer-sdk";
+import type * as ViewerView from "@ipab/viewer-sdk/view";
 import {
-  IDENTIFIER_PREFIX,
+  DEFAULT_TEMPLATE_VIEW_STATE,
   type TemplateViewData,
 } from "../src/shared/model.js";
-import { TemplateViewer } from "../src/shared/viewer.js";
+import { makeState, makeViewData, NEXT_CID } from "./fixtures.js";
 
-vi.mock("../src/server/runtime.js", () => ({
-  runSlideTemplateViewer: vi.fn(),
+vi.mock("@ipab/viewer-sdk", async (importOriginal) => ({
+  ...(await importOriginal<typeof ViewerSdk>()),
+  runViewer: vi.fn(),
 }));
-vi.mock("@ipab/mcp-apps-sdk/view", () => ({
-  connectMcpAppView: vi.fn(),
+vi.mock("@ipab/viewer-sdk/view", async (importOriginal) => ({
+  ...(await importOriginal<typeof ViewerView>()),
+  bootViewer: vi.fn(),
 }));
 
-const argv = process.argv;
-const exitCode = process.exitCode;
+const originalExitCode = process.exitCode;
+let cleanup: (() => void) | undefined;
+afterEach(() => {
+  act(() => {
+    cleanup?.();
+  });
+  cleanup = undefined;
+  document.body.replaceChildren();
+  vi.restoreAllMocks();
+  vi.resetAllMocks();
+  vi.unstubAllGlobals();
+  process.exitCode = originalExitCode;
+});
 
-function makeViewData(): TemplateViewData {
-  const schema = {
-    type: "object",
-    required: ["heading"],
-    properties: { heading: { type: "string", minLength: 1 } },
-  };
-  const example = { heading: "Hello World" };
-  return {
-    manifest: {
-      version: 1,
-      id: "hero",
-      title: "Hero",
-      description: "Hero slide",
-      whenToUse: "Opening slide",
-      runtime: { react: "^19.0.0" },
-      implementation: { entry: "template.mjs" },
-      schema,
-      example,
+function makeRuntime(initial = makeState()) {
+  let state = initial;
+  const listeners = new Set<
+    (state: ViewerSessionState<TemplateViewData>) => void
+  >();
+  const scheduleModelContext = vi
+    .fn<ViewerRuntime<TemplateViewData>["scheduleModelContext"]>()
+    .mockResolvedValue(undefined);
+  const query = vi.fn<ViewerRuntime<TemplateViewData>["query"]>();
+  const setViewState = vi
+    .fn<ViewerRuntime<TemplateViewData>["setViewState"]>()
+    .mockImplementation((next) => {
+      state = {
+        ...state,
+        meta: {
+          ...state.meta,
+          viewState: next,
+          viewStateSeq: (state.meta.viewStateSeq ?? 0) + 1,
+        },
+      };
+      for (const listener of listeners) listener(state);
+      return Promise.resolve(state);
+    });
+  const runtime: ViewerRuntime<TemplateViewData> = {
+    get current() {
+      return state;
     },
-    exampleHtml: '<div class="hero"><h1>Hello World</h1></div>',
-    templateCss: "",
-    entrySource: "export default () => () => null;",
-    lightThemeCss: ":root { --slide-bg: #fff; }\n",
-    darkThemeCss: ":root { --slide-bg: #000; }\n",
-    formattedSchema: JSON.stringify(schema, null, 2),
-    formattedExample: JSON.stringify(example, null, 2),
+    hostContext: {},
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    subscribeHostContext: () => () => {},
+    scheduleModelContext,
+    setViewState,
+    sendMessage: vi.fn(),
+    query,
+    close: vi.fn(),
+    createEmbeddedSessionHostBridge: vi.fn(),
+  };
+  return {
+    runtime,
+    scheduleModelContext,
+    setViewState,
+    query,
+    listeners,
+    update(next: typeof state) {
+      state = next;
+      act(() => {
+        for (const listener of listeners) listener(next);
+      });
+    },
   };
 }
 
-afterEach(() => {
-  process.argv = argv;
-  process.exitCode = exitCode;
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-  vi.resetAllMocks();
-  document.body.replaceChildren();
-});
+async function settle(action: () => void) {
+  await act(async () => {
+    action();
+    await Promise.resolve();
+  });
+}
 
-describe("standard Viewer entry points", { tags: ["unit"] }, () => {
-  test.each([["a-cid"], ["--folder", ".\\template", "--no-open"]])(
-    "uses standard source mode %j",
-    async (...args) => {
-      vi.resetModules();
-      process.argv = [process.execPath, "app.cjs", ...args];
-      vi.stubGlobal("ipab", {});
-      await import("../src/server/main.js");
-      expect(runSlideTemplateViewer).toHaveBeenCalledWith(
-        expect.objectContaining(
-          args[0] === "--folder"
-            ? { folder: ".\\template" }
-            : { source: "a-cid" },
-        ),
-      );
-    },
-  );
+async function loadWeb() {
+  vi.resetModules();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  document.body.innerHTML = '<div id="ipab-viewer"></div>';
+  const dispose = vi.fn();
+  vi.mocked(bootViewer).mockResolvedValue({ dispose });
+  const module = await import("../src/web/main.js");
+  await vi.waitFor(() => {
+    expect(bootViewer).toHaveBeenCalled();
+  });
+  return {
+    module,
+    dispose,
+    container: document.getElementById("ipab-viewer")!,
+  };
+}
 
-  test.each([{ args: [] }, { args: ["--folder"] }, { args: ["one", "two"] }])(
-    "rejects invalid source arguments %j",
-    async ({ args }) => {
-      vi.resetModules();
-      process.argv = [process.execPath, "app.cjs", ...args];
-      const error = vi.spyOn(console, "error").mockImplementation(() => {});
-      await import("../src/server/main.js");
-      await vi.waitFor(() => {
-        expect(process.exitCode).toBe(1);
-      });
-      expect(error).toHaveBeenCalledWith(
-        expect.objectContaining({
-          message:
-            "Expected one slide-template Bundle CID or folder, or --folder PATH.",
-        }),
-      );
-      expect(runSlideTemplateViewer).not.toHaveBeenCalled();
-    },
-  );
-
-  test("surfaces App loading failures", async () => {
+describe("SDK entrypoints", { tags: ["mock"] }, () => {
+  test("delegates the server lifecycle and surfaces SDK failures", async () => {
     vi.resetModules();
-    process.argv = [process.execPath, "app.cjs", "a-cid"];
-    vi.stubGlobal("ipab", {});
+    vi.mocked(runViewer).mockResolvedValue({ status: "aborted" });
+    await import("../src/server/main.js");
+    expect(runViewer).toHaveBeenCalledWith({
+      viewer: expect.objectContaining({
+        name: "ipab-slide-template-viewer",
+      }) as unknown,
+    });
+
+    vi.resetModules();
+    const failure = new Error("Missing Bundle CID");
+    vi.mocked(runViewer).mockRejectedValue(failure);
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
-    vi.mocked(runSlideTemplateViewer).mockRejectedValue(
-      new Error("Missing source"),
-    );
     await import("../src/server/main.js");
     await vi.waitFor(() => {
       expect(process.exitCode).toBe(1);
     });
-    expect(error).toHaveBeenCalledWith(
-      expect.objectContaining({ message: "Missing source" }),
+    expect(error).toHaveBeenCalledWith(failure);
+  });
+
+  test("boots the SDK mount and disposes on pagehide or explicit teardown", async () => {
+    const { module, dispose, container } = await loadWeb();
+    expect(bootViewer).toHaveBeenCalledWith({
+      appInfo: { name: "ipab-slide-template-view", version: "0.0.0" },
+      container,
+      mount: module.mountTemplateViewer,
+    });
+    window.dispatchEvent(new Event("pagehide"));
+    expect(dispose).toHaveBeenCalledTimes(1);
+    const handle = await module.startTemplateViewer();
+    handle.dispose();
+    window.dispatchEvent(new Event("pagehide"));
+    expect(dispose).toHaveBeenCalledTimes(2);
+    container.remove();
+    await expect(module.startTemplateViewer()).rejects.toThrow(
+      "Missing viewer container",
     );
   });
 
-  test("hydrates SSR markup, calls renderPreview RPC on edit, and cleans up on pagehide", async () => {
-    vi.resetModules();
-    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-    const data = makeViewData();
-    const ssrHtml = renderToString(createElement(TemplateViewer, data), {
-      identifierPrefix: IDENTIFIER_PREFIX,
-    });
-    document.body.innerHTML = `<div id="ipab-viewer">${ssrHtml}</div><script id="ipab-viewer-state" type="application/json">${JSON.stringify(data)}</script>`;
-
-    const close = vi.fn();
-    const request = vi.fn().mockResolvedValue({
-      structuredContent: {
-        ok: true,
-        html: '<div class="hero"><h1>Updated</h1></div>',
-      },
-    });
-    vi.mocked(connectMcpAppView).mockResolvedValue({
-      hostContext: {},
-      hostCapabilities: {},
-      closed: false,
-      callTool: request,
-      readResource: vi.fn(),
-      updateModelContext: vi.fn(),
-      scheduleModelContext: vi.fn(),
-      sendMessage: vi.fn(),
-      notifySizeChanged: vi.fn(),
-      startPolling: vi.fn(),
-      close,
-    } satisfies McpAppViewClient);
-
-    const mod = await import("../src/web/main.js");
-    await vi.waitFor(() => {
-      expect(connectMcpAppView).toHaveBeenCalled();
-    });
-    // Allow React hydrateRoot to commit and attach event handlers
-    await act(async () => {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 20);
-      });
-    });
-
-    const editor =
-      document.querySelector<HTMLTextAreaElement>("#payload-editor")!;
-    const nextPayload = JSON.stringify({ heading: "Updated" }, null, 2);
-    act(() => {
-      const descriptor = Object.getOwnPropertyDescriptor(
-        HTMLTextAreaElement.prototype,
-        "value",
-      );
-      descriptor?.set?.call(editor, nextPayload);
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-
-    await act(async () => {
-      await vi.waitFor(() => {
-        expect(request).toHaveBeenCalledWith("renderPreview", {
-          payloadText: nextPayload,
-        });
-      });
-    });
-    await vi.waitFor(() => {
-      expect(document.querySelector(".ipab-slide-canvas")?.innerHTML).toContain(
-        "Updated",
-      );
-    });
-
-    expect(mod.parseRenderPreviewResult({ ok: true, html: "<div/>" })).toEqual({
-      ok: true,
-      html: "<div/>",
-    });
-    expect(
-      mod.parseRenderPreviewResult({ ok: false, errors: ["bad"] }),
-    ).toEqual({
-      ok: false,
-      errors: ["bad"],
-    });
-    expect(() => mod.parseRenderPreviewResult(null)).toThrow(
-      "Invalid renderPreview response",
-    );
-    expect(() => mod.parseRenderPreviewResult({ ok: true })).toThrow(
-      "Malformed renderPreview response",
-    );
-
-    act(() => {
-      window.dispatchEvent(new Event("pagehide"));
-    });
-    expect(close).toHaveBeenCalled();
-
-    // Missing SSR elements rejects cleanly
-    document.body.replaceChildren();
-    await expect(mod.hydrateTemplateViewer()).rejects.toThrow(
-      "Missing SSR viewer or state",
-    );
-
-    // Pre-aborted signal closes connection and throws AbortError
-    document.body.innerHTML = `<div id="ipab-viewer">${ssrHtml}</div><script id="ipab-viewer-state" type="application/json">${JSON.stringify(data)}</script>`;
-    const abortClose = vi.fn();
-    const controller = new AbortController();
-    controller.abort();
-    await expect(
-      mod.hydrateTemplateViewer({
-        signal: controller.signal,
-        connect: () =>
-          Promise.resolve({
-            callTool: vi.fn(),
-            close: abortClose,
-          }),
-      }),
-    ).rejects.toThrow();
-    expect(abortClose).toHaveBeenCalled();
-  });
-
-  test.each([new Error("Hydration failed"), "failed"])(
-    "reports browser failure %s",
+  test.each([new Error("Handshake failed"), "failed"])(
+    "reports browser startup failure: %s",
     async (failure) => {
       vi.resetModules();
-      const data = makeViewData();
-      document.body.innerHTML = `<div id="ipab-viewer"></div><script id="ipab-viewer-state" type="application/json">${JSON.stringify(data)}</script>`;
-      vi.spyOn(console, "error").mockImplementation(() => {});
-      vi.mocked(connectMcpAppView).mockRejectedValue(failure);
+      document.body.innerHTML = '<div id="ipab-viewer"></div>';
+      vi.mocked(bootViewer).mockRejectedValue(failure);
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
       await import("../src/web/main.js");
       await vi.waitFor(() => {
         expect(document.querySelector('[role="alert"]')).not.toBeNull();
       });
+      expect(error).toHaveBeenCalledWith(failure);
       expect(document.querySelector('[role="alert"]')?.textContent).toBe(
         failure instanceof Error ? failure.message : "Viewer startup failed.",
       );
     },
   );
+});
 
-  test("syncs lightweight model context, isolates errors, clears before close/pagehide, and supports legacy stubs", async () => {
-    vi.resetModules();
-    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-
-    const schema = {
-      type: "object",
-      additionalProperties: false,
-      required: ["title", "left", "right"],
-      properties: {
-        title: { type: "string", minLength: 1 },
-        left: { type: "string", minLength: 1 },
-        right: { type: "string", minLength: 1 },
-      },
-    };
-    const example = {
-      title: "Before vs After",
-      left: "Manual decks",
-      right: "Open HTML Slides",
-    };
-    const data: TemplateViewData = {
-      manifest: {
-        version: 1,
-        id: "two-column",
-        title: "Two Column Comparison",
-        description: "Side-by-side comparison",
-        whenToUse: "Compare two options",
-        runtime: { react: "^19.0.0" },
-        implementation: { entry: "template.mjs" },
-        schema,
-        example,
-      },
-      exampleHtml: '<div class="two-col"><h1>Before vs After</h1></div>',
-      templateCss: "",
-      entrySource: "export default () => () => null;",
-      lightThemeCss: ":root { --slide-bg: #fff; }\n",
-      darkThemeCss: ":root { --slide-bg: #000; }\n",
-      formattedSchema: JSON.stringify(schema, null, 2),
-      formattedExample: JSON.stringify(example, null, 2),
-    };
-    const ssrHtml = renderToString(createElement(TemplateViewer, data), {
-      identifierPrefix: IDENTIFIER_PREFIX,
+describe("temporary preview viewState", { tags: ["mock"] }, () => {
+  test("renders Agent data, keeps example unchanged, syncs citations and resets without editing", async () => {
+    const { module, container } = await loadWeb();
+    const host = makeRuntime();
+    const query = host.query.mockResolvedValue({
+      content: [],
+      structuredContent: { html: "<h1>A much longer heading</h1>" },
     });
-    const mountSsr = () => {
-      document.body.innerHTML = `<div id="ipab-viewer">${ssrHtml}</div><script id="ipab-viewer-state" type="application/json">${JSON.stringify(data)}</script>`;
-    };
-
-    // Suppress module top-level auto-hydration by leaving DOM empty during import
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    const mod = await import("../src/web/main.js");
-    await act(async () => {
-      await Promise.resolve();
+    act(() => {
+      cleanup = module.mountTemplateViewer(container, host.runtime);
     });
-
-    // Instance 1: full lifecycle + close() ordering
-    mountSsr();
-    const events: string[] = [];
-    const scheduleModelContext = vi
-      .fn<(params: McpAppModelContextParams | null) => Promise<void>>()
-      .mockResolvedValue(undefined);
-    const lastScheduled = () => scheduleModelContext.mock.calls.at(-1)?.[0];
-    const updateModelContext = vi.fn().mockImplementation(() => {
-      events.push("clear");
-      return Promise.reject(new Error("Host teardown"));
+    const data = { heading: "A much longer heading" };
+    await settle(() => {
+      host.update({
+        ...host.runtime.current,
+        meta: {
+          ...host.runtime.current.meta,
+          viewState: { theme: "dark", sourceOpen: true, preview: { data } },
+          viewStateSeq: 1,
+        },
+      });
     });
-    const closeSpy = vi.fn().mockImplementation(() => {
-      events.push("close");
-    });
-    const callTool = vi.fn().mockResolvedValue({
-      structuredContent: {
-        ok: true,
-        html: '<div class="two-col"><h1>Custom</h1></div>',
+    expect(query).toHaveBeenCalledExactlyOnceWith("template_preview", { data });
+    expect(container.querySelector(".ipab-slide-canvas")?.textContent).toBe(
+      data.heading,
+    );
+    expect(container.textContent).toContain("Temporary preview");
+    expect(
+      container.querySelector('[data-ipab-target="template/example"]')
+        ?.textContent,
+    ).toContain("Hello World");
+    expect(
+      container.querySelector(".slide-stage")?.getAttribute("data-theme"),
+    ).toBe("dark");
+    expect(
+      container
+        .querySelector("details:not(.preview-data)")
+        ?.hasAttribute("open"),
+    ).toBe(true);
+    host.update({
+      ...host.runtime.current,
+      meta: {
+        ...host.runtime.current.meta,
+        citations: {
+          seq: 1,
+          citations: [{ locator: "template/preview/element/1" }],
+          panelOpen: true,
+          scroll: false,
+        },
       },
     });
+    const shadow = document.querySelector(
+      "[data-ipab-selection-host]",
+    )!.shadowRoot!;
+    expect(shadow.querySelector('[data-ref="1"]')?.textContent).toContain(
+      data.heading,
+    );
+    const reset = container.querySelector<HTMLButtonElement>(".preview-reset")!;
+    await settle(() => {
+      reset.click();
+    });
+    expect(host.setViewState).toHaveBeenLastCalledWith({
+      theme: "dark",
+      sourceOpen: true,
+      preview: null,
+    });
+    expect(
+      container.querySelector(".ipab-slide-canvas")?.textContent,
+    ).toContain("Hello World");
+    expect(container.textContent).toContain("Bundle example");
+    expect(container.querySelector(".preview-reset")).toBeNull();
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(host.runtime.current.meta).toMatchObject({
+      revision: 0,
+      dirty: false,
+    });
+  });
 
-    const handle = await mod.hydrateTemplateViewer({
-      connect: () =>
-        Promise.resolve({
-          callTool,
-          close: closeSpy,
-          scheduleModelContext,
-          updateModelContext,
+  test("does not re-render custom data for theme/source changes and serializes UI patches", async () => {
+    const { module, container } = await loadWeb();
+    const base = makeState();
+    const data = { heading: "Preview" };
+    const host = makeRuntime({
+      ...base,
+      meta: {
+        ...base.meta,
+        viewState: { ...DEFAULT_TEMPLATE_VIEW_STATE, preview: { data } },
+      },
+    });
+    const query = host.query.mockResolvedValue({
+      content: [],
+      structuredContent: { html: "<h1>Preview</h1>" },
+    });
+    await settle(() => {
+      cleanup = module.mountTemplateViewer(container, host.runtime);
+    });
+    await settle(() => {
+      container
+        .querySelector<HTMLButtonElement>(".theme-toggle button:last-child")!
+        .click();
+      const source = container.querySelector<HTMLDetailsElement>(
+        ".source-section details",
+      )!;
+      source.open = true;
+      source.dispatchEvent(new Event("toggle", { bubbles: true }));
+    });
+    expect(host.runtime.current.meta.viewState).toEqual({
+      theme: "dark",
+      sourceOpen: true,
+      preview: { data },
+    });
+    expect(query).toHaveBeenCalledTimes(1);
+    await settle(() => {
+      container
+        .querySelector<HTMLButtonElement>(".theme-toggle button:last-child")!
+        .click();
+    });
+    expect(host.setViewState).toHaveBeenCalledTimes(2);
+  });
+
+  test("ignores stale query results across new preview data, Bundle replacement and reset", async () => {
+    const { module, container } = await loadWeb();
+    const host = makeRuntime();
+    const resolvers: ((html: string) => void)[] = [];
+    host.query.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvers.push((html) => {
+            resolve({ content: [], structuredContent: { html } });
+          });
         }),
-    });
-
-    await vi.waitFor(() => {
-      expect(scheduleModelContext).toHaveBeenCalledTimes(1);
-    });
-    expect(lastScheduled()).toEqual({
-      content: [
-        {
-          type: "text",
-          text: 'Slide Template Viewer — Template "Two Column Comparison" (id="two-column", v1). Preview: theme=light, payload=example, validation=valid.',
-        },
-      ],
-      structuredContent: {
-        app: "ipab-slide-template-viewer",
-        template: {
-          id: "two-column",
-          title: "Two Column Comparison",
-          version: 1,
-        },
-        preview: {
-          theme: "light",
-          payloadMode: "example",
-          validationStatus: "valid",
-          errorCount: 0,
-        },
-      },
-    });
-
-    // Switch to Dark theme
-    const themeButtons = document.querySelectorAll<HTMLButtonElement>(
-      ".theme-toggle button",
     );
     act(() => {
-      themeButtons[1]!.click();
+      cleanup = module.mountTemplateViewer(container, host.runtime);
     });
-    expect(lastScheduled()?.structuredContent?.preview).toEqual({
-      theme: "dark",
-      payloadMode: "example",
-      validationStatus: "valid",
-      errorCount: 0,
+    const show = (
+      heading: string,
+      cid = host.runtime.current.meta.bundle.cid,
+    ) => {
+      host.update({
+        ...host.runtime.current,
+        meta: {
+          ...host.runtime.current.meta,
+          bundle: { ...host.runtime.current.meta.bundle, cid },
+          viewState: {
+            ...DEFAULT_TEMPLATE_VIEW_STATE,
+            preview: { data: { heading } },
+          },
+        },
+      });
+    };
+    show("First");
+    expect(container.querySelector('[role="status"]')?.textContent).toBe(
+      "Rendering preview...",
+    );
+    expect(container.querySelector(".ipab-slide-canvas")).toBeNull();
+    show("Second");
+    await settle(() => {
+      resolvers[1]!("<h1>Second</h1>");
     });
+    await settle(() => {
+      resolvers[0]!("<h1>Stale First</h1>");
+    });
+    expect(container.querySelector(".ipab-slide-canvas")?.textContent).toBe(
+      "Second",
+    );
+    show("Second", NEXT_CID);
+    expect(container.querySelector(".ipab-slide-canvas")).toBeNull();
+    await settle(() => {
+      container.querySelector<HTMLButtonElement>(".preview-reset")!.click();
+    });
+    await settle(() => {
+      resolvers[2]!("<h1>Stale Bundle</h1>");
+    });
+    expect(
+      container.querySelector(".ipab-slide-canvas")?.textContent,
+    ).toContain("Hello World");
+  });
 
-    // Valid custom JSON payload
-    const editor =
-      document.querySelector<HTMLTextAreaElement>("#payload-editor")!;
-    const setEditor = (value: string) => {
+  test("waits for preview DOM before Agent focus and reveals Preview Data without changing sourceOpen", async () => {
+    const { module, container } = await loadWeb();
+    const host = makeRuntime();
+    let finish!: (
+      value: Awaited<ReturnType<ViewerRuntime<TemplateViewData>["query"]>>,
+    ) => void;
+    host.query.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    act(() => {
+      cleanup = module.mountTemplateViewer(container, host.runtime);
+    });
+    host.update({
+      ...host.runtime.current,
+      meta: {
+        ...host.runtime.current.meta,
+        viewState: {
+          ...DEFAULT_TEMPLATE_VIEW_STATE,
+          preview: { data: { heading: "Focused" } },
+        },
+        citations: {
+          seq: 1,
+          citations: [{ locator: "template/preview/element/1" }],
+          panelOpen: true,
+          focus: 1,
+        },
+      },
+    });
+    expect(container.querySelector(".ipab-slide-canvas")).toBeNull();
+    await settle(() => {
+      finish({ content: [], structuredContent: { html: "<h1>Focused</h1>" } });
+    });
+    const shadow = document.querySelector(
+      "[data-ipab-selection-host]",
+    )!.shadowRoot!;
+    expect(
+      shadow.querySelector('[data-ref="1"][data-focused="true"]'),
+    ).not.toBeNull();
+    expect(container.querySelector("h1[data-ipab-target]")?.textContent).toBe(
+      "Focused",
+    );
+    host.update({
+      ...host.runtime.current,
+      meta: {
+        ...host.runtime.current.meta,
+        citations: {
+          seq: 2,
+          citations: [{ locator: "template/preview/data" }],
+          focus: 1,
+        },
+      },
+    });
+    expect(
+      container.querySelector<HTMLDetailsElement>(".preview-data")!.open,
+    ).toBe(true);
+    expect(host.runtime.current.meta.viewState).toMatchObject({
+      sourceOpen: false,
+    });
+  });
+
+  test.each(["reject", "dispose"])(
+    "ignores stale rendering after %s",
+    async (mode) => {
+      const { module, container } = await loadWeb();
+      const host = makeRuntime();
+      let reject!: (error: unknown) => void;
+      host.query.mockImplementation(
+        () =>
+          new Promise((_resolve, fail) => {
+            reject = fail;
+          }),
+      );
       act(() => {
-        const descriptor = Object.getOwnPropertyDescriptor(
-          HTMLTextAreaElement.prototype,
-          "value",
-        );
-        descriptor?.set?.call(editor, value);
-        editor.dispatchEvent(new Event("input", { bubbles: true }));
+        cleanup = module.mountTemplateViewer(container, host.runtime);
       });
-    };
-    const validCustom = JSON.stringify(
-      { title: "Custom", left: "L", right: "R" },
-      null,
-      2,
+      host.update({
+        ...host.runtime.current,
+        meta: {
+          ...host.runtime.current.meta,
+          viewState: {
+            ...DEFAULT_TEMPLATE_VIEW_STATE,
+            preview: { data: null },
+          },
+        },
+      });
+      if (mode === "dispose") {
+        act(() => {
+          cleanup!();
+        });
+        cleanup = undefined;
+      } else {
+        await settle(() => {
+          container.querySelector<HTMLButtonElement>(".preview-reset")!.click();
+        });
+      }
+      await settle(() => {
+        reject("Late rendering failure");
+      });
+      expect(document.querySelector('[role="alert"]')).toBeNull();
+    },
+  );
+
+  test.each([
+    {
+      content: [{ type: "text" as const, text: "Invalid slide data" }],
+      isError: true,
+    },
+    { content: [], structuredContent: { invalid: "No HTML" } },
+  ])(
+    "shows explicit preview errors instead of a success-shaped fallback: %j",
+    async (result) => {
+      const { module, container } = await loadWeb();
+      const host = makeRuntime();
+      host.query.mockResolvedValue(result);
+      act(() => {
+        cleanup = module.mountTemplateViewer(container, host.runtime);
+      });
+      await settle(() => {
+        host.update({
+          ...host.runtime.current,
+          meta: {
+            ...host.runtime.current.meta,
+            viewState: {
+              ...DEFAULT_TEMPLATE_VIEW_STATE,
+              preview: { data: {} },
+            },
+          },
+        });
+      });
+      expect(
+        container.querySelector(".preview-error")?.textContent,
+      ).toBeTruthy();
+      expect(container.querySelector(".ipab-slide-canvas")).toBeNull();
+      expect(container.querySelector(".preview-reset")).not.toBeNull();
+    },
+  );
+
+  test("surfaces viewState write errors and preserves authoritative presentation", async () => {
+    const { module, container } = await loadWeb();
+    const host = makeRuntime();
+    host.setViewState.mockRejectedValueOnce(
+      new Error("Host refused view state"),
     );
-    setEditor(validCustom);
-    await vi.waitFor(() => {
-      expect(callTool).toHaveBeenCalledWith("renderPreview", {
-        payloadText: validCustom,
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    act(() => {
+      cleanup = module.mountTemplateViewer(container, host.runtime);
+    });
+    await settle(() => {
+      container
+        .querySelector<HTMLButtonElement>(".theme-toggle button:last-child")!
+        .click();
+    });
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe(
+      "Host refused view state",
+    );
+    expect(error).toHaveBeenCalled();
+    expect(
+      container.querySelector(".slide-stage")?.getAttribute("data-theme"),
+    ).toBe("light");
+    await settle(() => {
+      container
+        .querySelector<HTMLButtonElement>(".theme-toggle button:last-child")!
+        .click();
+    });
+    expect(
+      container.querySelector(".slide-stage")?.getAttribute("data-theme"),
+    ).toBe("dark");
+  });
+});
+
+describe("DOM selection integration", { tags: ["mock"] }, () => {
+  test.each(["template/source", "template/preview/data"])(
+    "hides collapsed content overlays for %s but preserves its citation and Locate",
+    async (locator) => {
+      const { module, container } = await loadWeb();
+      const initial = makeState();
+      const host = makeRuntime({
+        ...initial,
+        meta: {
+          ...initial.meta,
+          viewState: {
+            ...DEFAULT_TEMPLATE_VIEW_STATE,
+            preview: { data: { heading: "Preview" } },
+          },
+          citations: {
+            seq: 1,
+            citations: [{ locator, ref: 3 }],
+            panelOpen: true,
+            focus: 3,
+          },
+        },
       });
-    });
-    expect(lastScheduled()?.structuredContent?.preview).toEqual({
-      theme: "dark",
-      payloadMode: "custom",
-      validationStatus: "valid",
-      errorCount: 0,
-    });
+      host.query.mockResolvedValue({
+        content: [],
+        structuredContent: { html: "<h1>Preview</h1>" },
+      });
+      // Closed native details can retain non-zero bounds for hidden descendants.
+      vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(10, 20, 400, 200),
+      );
+      await settle(() => {
+        cleanup = module.mountTemplateViewer(container, host.runtime);
+      });
+      const shadow = document.querySelector(
+        "[data-ipab-selection-host]",
+      )!.shadowRoot!;
+      const details = container.querySelector<HTMLDetailsElement>(
+        locator === "template/source"
+          ? ".source-section details"
+          : ".preview-data",
+      )!;
+      expect(details.open).toBe(true);
+      expect(shadow.querySelector(".box-selected")).not.toBeNull();
 
-    // Invalid payload
-    setEditor(JSON.stringify({ title: "Only title" }));
-    expect(lastScheduled()?.structuredContent?.preview).toEqual({
-      theme: "dark",
-      payloadMode: "custom",
-      validationStatus: "invalid",
-      errorCount: 2,
-    });
+      await settle(() => {
+        details.open = false;
+        details.dispatchEvent(new Event("toggle"));
+      });
+      expect(shadow.querySelector(".box-selected")).toBeNull();
+      expect(shadow.querySelector(".box-pulse")).toBeNull();
+      expect(shadow.querySelector('[data-ref="3"]')).not.toBeNull();
 
-    // Reset to Example
-    const resetBtn =
-      document.querySelector<HTMLButtonElement>(".reset-button")!;
+      await settle(() => {
+        shadow
+          .querySelector<HTMLButtonElement>(
+            '[data-ref="3"] [data-action="focus"]',
+          )!
+          .click();
+      });
+      expect(details.open).toBe(true);
+      expect(shadow.querySelector(".box-selected")).not.toBeNull();
+    },
+  );
+
+  test("picks annotated targets, sends numbered context and applies Agent regions/panel/focus", async () => {
+    const { module, container } = await loadWeb();
+    const host = makeRuntime();
+    const scrollIntoView = vi.fn();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({
+      x: 10,
+      y: 20,
+      top: 20,
+      left: 10,
+      right: 410,
+      bottom: 220,
+      width: 400,
+      height: 200,
+      toJSON: () => ({}),
+    });
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value: scrollIntoView,
+    });
     act(() => {
-      resetBtn.click();
+      cleanup = module.mountTemplateViewer(container, host.runtime);
     });
-    expect(lastScheduled()?.structuredContent?.preview).toEqual({
-      theme: "dark",
-      payloadMode: "example",
-      validationStatus: "valid",
-      errorCount: 0,
+    const shadow = document.querySelector(
+      "[data-ipab-selection-host]",
+    )!.shadowRoot!;
+    expect(shadow.querySelector("style")!.textContent).toContain("z-index: 20");
+    expect(shadow.querySelector("style")!.textContent).toContain("z-index: 30");
+    shadow
+      .querySelector<HTMLButtonElement>('[data-action="toggle-panel"]')!
+      .click();
+    const heading = container.querySelector("h1[data-ipab-target]")!;
+    heading.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(host.scheduleModelContext).toHaveBeenCalledWith(
+        expect.objectContaining({
+          structuredContent: expect.objectContaining({
+            citations: [
+              expect.objectContaining({
+                ref: 1,
+                locator: "template/preview/element/1",
+              }) as unknown,
+            ],
+          }) as unknown,
+        }),
+        undefined,
+      );
     });
+    expect(shadow.querySelector('[data-ref="1"]')).not.toBeNull();
+    const region = { x: 0.1, y: 0.2, width: 0.5, height: 0.3 };
+    host.update({
+      ...host.runtime.current,
+      meta: {
+        ...host.runtime.current.meta,
+        citations: {
+          seq: 1,
+          citations: [{ locator: "template/preview/canvas", ref: 2, region }],
+          panelOpen: true,
+          picking: false,
+          focus: 2,
+        },
+      },
+    });
+    expect(
+      shadow.querySelector('[data-ref="2"]')?.getAttribute("data-focused"),
+    ).toBe("true");
+    const highlight = shadow.querySelector<HTMLElement>(".box-selected");
+    expect(highlight?.style.left).toBe("50px");
+    expect(highlight?.style.top).toBe("60px");
+    expect(highlight?.style.width).toBe("200px");
+    expect(highlight?.style.height).toBe("60px");
+    expect(scrollIntoView).toHaveBeenCalled();
 
-    // Rejected scheduleModelContext is silently isolated and rolls back dedupe key
-    scheduleModelContext.mockRejectedValueOnce(new Error("RPC rejected"));
+    host.update({
+      ...host.runtime.current,
+      meta: {
+        ...host.runtime.current.meta,
+        citations: {
+          seq: 2,
+          citations: [{ locator: "template/source", ref: 7 }],
+          focus: 7,
+          panelOpen: true,
+          picking: true,
+        },
+      },
+    });
+    expect(container.querySelector("details")!.open).toBe(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await vi.waitFor(() => {
+      expect(
+        shadow.querySelector('[data-ref="7"]')?.getAttribute("data-focused"),
+      ).toBe("true");
+    });
+    expect(
+      shadow
+        .querySelector('[data-action="pick"]')!
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    container.querySelector("details")!.open = false;
+    host.update({
+      ...host.runtime.current,
+      meta: {
+        ...host.runtime.current.meta,
+        citations: { seq: 3, focus: 7, scroll: false },
+      },
+    });
+    expect(container.querySelector("details")!.open).toBe(true);
+    container.querySelector("details")!.open = false;
+    shadow
+      .querySelector<HTMLButtonElement>('[data-ref="7"] [data-action="focus"]')!
+      .click();
+    expect(container.querySelector("details")!.open).toBe(true);
+
+    // Bidirectional viewState synchronization
     act(() => {
-      themeButtons[0]!.click();
+      container
+        .querySelector<HTMLButtonElement>(".theme-toggle button:last-child")!
+        .click();
     });
     await act(async () => {
       await Promise.resolve();
     });
+    expect(host.setViewState).toHaveBeenCalledWith({
+      theme: "dark",
+      sourceOpen: true,
+      preview: null,
+    });
+    host.update({
+      ...host.runtime.current,
+      meta: {
+        ...host.runtime.current.meta,
+        viewState: { theme: "light", sourceOpen: true, preview: null },
+        viewStateSeq: 99,
+      },
+    });
     expect(
-      document.querySelector(".slide-stage")?.getAttribute("data-theme"),
+      container.querySelector(".slide-stage")!.getAttribute("data-theme"),
     ).toBe("light");
-
-    // Synchronous throw in scheduleModelContext is also silently isolated
-    scheduleModelContext.mockImplementationOnce(() => {
-      throw new Error("Sync context error");
+    expect(container.querySelector("details")!.open).toBe(true);
+    host.update({
+      ...host.runtime.current,
+      meta: {
+        ...host.runtime.current.meta,
+        citations: { seq: 4, citations: [], panelOpen: false, picking: false },
+      },
     });
+    expect(shadow.querySelector('[data-ref="7"]')).toBeNull();
+    const callsBefore = scrollIntoView.mock.calls.length;
+    host.update({
+      ...host.runtime.current,
+      meta: {
+        ...host.runtime.current.meta,
+        citations: {
+          seq: 5,
+          citations: [
+            {
+              locator: "template/preview/canvas",
+              region: { x: 12, y: 8, width: 100, height: 40, unit: "px" },
+            },
+          ],
+          panelOpen: true,
+          scroll: false,
+        },
+      },
+    });
+    const pixelHighlight = shadow.querySelector<HTMLElement>(".box-selected")!;
+    expect(pixelHighlight.style.left).toBe("22px");
+    expect(pixelHighlight.style.top).toBe("28px");
+    expect(pixelHighlight.style.width).toBe("100px");
+    expect(pixelHighlight.style.height).toBe("40px");
+    expect(scrollIntoView).toHaveBeenCalledTimes(callsBefore);
     act(() => {
-      themeButtons[1]!.click();
+      cleanup!();
     });
-    expect(
-      document.querySelector(".slide-stage")?.getAttribute("data-theme"),
-    ).toBe("dark");
+    cleanup = undefined;
+    expect(host.listeners.size).toBe(0);
+    expect(document.querySelector("[data-ipab-selection-host]")).toBeNull();
+    expect(container.childElementCount).toBe(0);
+  });
 
-    // close() clears context before connection.close(), idempotent on second call
-    act(() => {
-      handle.close();
-      handle.close();
+  test("expands initial source citations and synchronizes labels, theme, model and Bundle changes", async () => {
+    const { module, container } = await loadWeb();
+    const base = makeState();
+    const state = {
+      ...base,
+      meta: {
+        ...base.meta,
+        citations: {
+          seq: 1,
+          citations: [{ locator: "template/source" }],
+          focus: 1,
+        },
+      },
+    };
+    const host = makeRuntime(state);
+    await settle(() => {
+      cleanup = module.mountTemplateViewer(container, host.runtime);
     });
-    expect(updateModelContext).toHaveBeenCalledTimes(1);
-    expect(updateModelContext).toHaveBeenCalledWith(null);
-    expect(closeSpy).toHaveBeenCalledTimes(1);
-    expect(events).toEqual(["clear", "close"]);
-
-    // Instance 2: pagehide clears context before connection.close(), even on sync throw
-    mountSsr();
-    const pagehideEvents: string[] = [];
-    const pagehideUpdate = vi.fn().mockImplementation(() => {
-      pagehideEvents.push("clear");
-      throw new Error("Sync clear failure");
+    const shadow = document.querySelector(
+      "[data-ipab-selection-host]",
+    )!.shadowRoot!;
+    expect(container.querySelector("details")!.open).toBe(true);
+    await settle(() => {
+      const details = container.querySelector("details")!;
+      details.open = false;
+      details.dispatchEvent(new Event("toggle"));
     });
-    const pagehideClose = vi.fn().mockImplementation(() => {
-      pagehideEvents.push("close");
+    host.update({
+      ...host.runtime.current,
+      meta: { ...host.runtime.current.meta, revision: 1 },
     });
-    await mod.hydrateTemplateViewer({
-      connect: () =>
-        Promise.resolve({
-          callTool: vi.fn(),
-          close: pagehideClose,
-          scheduleModelContext: vi.fn().mockResolvedValue(undefined),
-          updateModelContext: pagehideUpdate,
-        }),
+    expect(container.querySelector("details")!.open).toBe(false);
+    await settle(() => {
+      host.update({
+        ...host.runtime.current,
+        meta: {
+          ...host.runtime.current.meta,
+          citations: {
+            seq: 2,
+            focus: "template/source",
+          },
+        },
+      });
     });
-    act(() => {
-      window.dispatchEvent(new Event("pagehide"));
+    expect(container.querySelector("details")!.open).toBe(true);
+    host.update({
+      ...state,
+      meta: {
+        ...state.meta,
+        citations: {
+          seq: 3,
+          citations: [{ locator: "template/preview/element/1", ref: 2 }],
+        },
+      },
     });
-    expect(pagehideUpdate).toHaveBeenCalledTimes(1);
-    expect(pagehideUpdate).toHaveBeenCalledWith(null);
-    expect(pagehideClose).toHaveBeenCalledTimes(1);
-    expect(pagehideEvents).toEqual(["clear", "close"]);
-
-    // Instance 3: legacy stub without optional model-context methods
-    mountSsr();
-    const legacyClose = vi.fn();
-    const legacyHandle = await mod.hydrateTemplateViewer({
-      connect: () =>
-        Promise.resolve({
-          callTool: vi.fn(),
-          close: legacyClose,
-        }),
+    const buttons = container.querySelectorAll("button");
+    await settle(() => {
+      buttons[1]!.click();
     });
-    const legacyButtons = document.querySelectorAll<HTMLButtonElement>(
-      ".theme-toggle button",
+    expect(shadow.querySelector('[data-ref="2"]')).not.toBeNull();
+    host.update({
+      model: makeViewData({ exampleHtml: "<h1>Updated Heading</h1>" }),
+      meta: { ...state.meta, revision: 1, citations: null },
+    });
+    expect(shadow.querySelector('[data-ref="2"]')!.textContent).toContain(
+      "Updated Heading",
     );
-    act(() => {
-      legacyButtons[1]!.click();
+    host.update({
+      ...host.runtime.current,
+      meta: {
+        ...host.runtime.current.meta,
+        revision: 2,
+        confirmedCid: NEXT_CID,
+        bundle: { ...state.meta.bundle, cid: NEXT_CID },
+      },
     });
-    expect(
-      document.querySelector(".slide-stage")?.getAttribute("data-theme"),
-    ).toBe("dark");
+    expect(shadow.querySelector("[data-ref]")).toBeNull();
+    expect(container.textContent).toContain(`Confirmed CID: ${NEXT_CID}`);
+    expect(container.textContent).toContain("Revision: 2");
+  });
+
+  test("reports live render failures and cleans up failed initial mounts", async () => {
+    const { module, container } = await loadWeb();
+    const state = makeState();
+    const host = makeRuntime(state);
     act(() => {
-      legacyHandle.close();
+      cleanup = module.mountTemplateViewer(container, host.runtime);
     });
-    expect(legacyClose).toHaveBeenCalledTimes(1);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const readMeta = vi
+      .fn(() => state.meta)
+      .mockImplementationOnce(() => {
+        throw new Error("Unreadable session state");
+      });
+    const invalid = {
+      ...state,
+      get meta() {
+        return readMeta();
+      },
+    };
+    host.update(invalid);
+    expect(error).toHaveBeenCalled();
+    expect(document.querySelector('[role="alert"]')).not.toBeNull();
+    act(() => {
+      cleanup!();
+    });
+    cleanup = undefined;
+    expect(() =>
+      module.mountTemplateViewer(container, {
+        ...host.runtime,
+        get current(): never {
+          throw new Error("Unreadable initial state");
+        },
+      }),
+    ).toThrow("Unreadable initial state");
+    expect(host.listeners.size).toBe(0);
   });
 });

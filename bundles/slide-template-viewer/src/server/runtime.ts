@@ -1,340 +1,134 @@
-import { lstat, readFile as readFsFile, realpath } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
-import { createElement } from "react";
-import { renderToString } from "react-dom/server";
 import {
-  encodeSchema,
-  parseBundleManifest,
-  parseBundleType,
   parseData,
-  safePath,
   validateSchemaValue,
+  encodeSchema,
 } from "@ipab/bundle/data";
-import { slideTemplateType } from "@ipab/slides-spec";
+import { parseSlideTemplate, slideTemplateType } from "@ipab/slides-spec";
 import {
-  defineMcpApp,
-  startMcpApp,
-  type StartMcpAppOptions,
-} from "@ipab/mcp-apps-sdk";
-import type { IpabAppContext } from "@ipab/app-sdk";
+  defineViewer,
+  readViewerFile,
+  type ViewerCodec,
+} from "@ipab/viewer-sdk";
 import { z } from "zod";
 import {
-  IDENTIFIER_PREFIX,
-  STATE_MARKER,
-  VIEWER_MARKER,
+  DEFAULT_TEMPLATE_VIEW_STATE,
+  previewDataSchema,
+  templateViewStateSchema,
+  type TemplateViewData,
 } from "../shared/model.js";
-import { TemplateViewer } from "../shared/viewer.js";
-import {
-  prepareTemplateRuntime,
-  type PreparedTemplateRuntime,
-} from "./prepare.js";
-
-const DEFAULT_FRONTEND_ROOT = "resources/web";
-const MAX_STATE_BYTES = 1024 * 1024;
-
-export interface RunSlideTemplateViewerOptions extends Omit<
-  StartMcpAppOptions,
-  "mcpApp" | "context"
-> {
-  readonly context: IpabAppContext;
-  readonly contentCid?: string;
-  readonly folder?: string;
-  readonly source?: string;
-  readonly frontendRoot?: string;
-}
+import { prepareTemplate, renderTemplatePreview } from "./prepare.js";
 
 export const TEMPLATE_VIEW_URI = "ui://ipab-slide-template/index.html";
-const renderPreviewRequestParser = z
-  .object({ payloadText: z.string() })
-  .strict();
+const MAX_STATE_BYTES = 1024 * 1024;
+const emptyInput = z.object({}).strict();
+const templateViewDataSchema = z.object({
+  manifest: z.unknown().transform(parseSlideTemplate),
+  exampleHtml: z.string(),
+  templateCss: z.string(),
+  entrySource: z.string(),
+  lightThemeCss: z.string(),
+  darkThemeCss: z.string(),
+  formattedSchema: z.string(),
+  formattedExample: z.string(),
+});
 
-async function readStreamBytes(
-  stream: ReadableStream<Uint8Array>,
-  signal: AbortSignal,
-): Promise<Uint8Array> {
-  const parts: Uint8Array[] = [];
-  let length = 0;
-  await stream.pipeTo(
-    new WritableStream<Uint8Array>({
-      write(part) {
-        signal.throwIfAborted();
-        length += part.byteLength;
-        parts.push(part);
-      },
-    }),
-    { signal },
-  );
-  const bytes = new Uint8Array(length);
-  let offset = 0;
-  for (const part of parts) {
-    bytes.set(part, offset);
-    offset += part.byteLength;
-  }
-  return bytes;
-}
-
-async function resolveViewerSource(
-  source: string,
-): Promise<{ folder: string } | { contentCid: string }> {
-  if (!source || source.length > 4096) {
-    throw new Error("Viewer source must contain 1..4096 characters");
-  }
-  try {
-    const resolved = resolve(source);
-    const info = await lstat(resolved);
-    if (info.isDirectory() || info.isSymbolicLink()) {
-      return { folder: resolved };
-    }
-    throw new Error("Viewer source exists but is not a directory");
-  } catch (error: unknown) {
-    if (
-      error &&
-      typeof error === "object" &&
-      "code" in error &&
-      error.code === "ENOENT"
-    ) {
-      return { contentCid: source };
-    }
-    throw error;
-  }
-}
-
-async function createFolderReader(
-  directory: string,
-  signal: AbortSignal,
-): Promise<(path: string) => Promise<ReadableStream<Uint8Array>>> {
-  const root = resolve(directory);
-  const rootStat = await lstat(root);
-  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
-    throw new Error(
-      "Viewer folder must be a real directory, not a symbolic link",
+export const slideTemplateCodec: ViewerCodec<TemplateViewData> = {
+  type: slideTemplateType,
+  async load(bundle, { signal }) {
+    const data = parseData(
+      await readViewerFile(
+        await bundle.readFile(bundle.manifest.entry, signal ? { signal } : {}),
+        1024 * 1024,
+        signal,
+      ),
+      bundle.type.contentType,
     );
-  }
-  const identity = await realpath(root);
-
-  return async (path: string) => {
-    signal.throwIfAborted();
-    safePath(path);
-    let current = root;
-    for (const part of path.split("/")) {
-      current = resolve(current, part);
-      const info = await lstat(current);
-      if (info.isSymbolicLink()) {
-        throw new Error(`Viewer folder rejects symbolic links: ${path}`);
-      }
-    }
-    const actual = await realpath(current);
-    const within = relative(identity, actual);
-    if (
-      !within ||
-      isAbsolute(within) ||
-      within === ".." ||
-      within.startsWith(`..${sep}`)
-    ) {
-      throw new Error(`Viewer resource escaped its folder: ${path}`);
-    }
-    const stat = await lstat(current);
-    if (!stat.isFile()) {
-      throw new Error(`Viewer resource must be a regular file: ${path}`);
-    }
-    const buffer = await readFsFile(current, { signal });
-    const bytes = new Uint8Array(
-      buffer.buffer,
-      buffer.byteOffset,
-      buffer.byteLength,
-    );
-    return new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(bytes);
-        controller.close();
+    const schema = await encodeSchema(slideTemplateType);
+    let work = 0;
+    validateSchemaValue(schema, data, {
+      depth: 64,
+      charge() {
+        if (++work > 100_000) {
+          throw new Error("Viewer validation budget exceeded");
+        }
       },
     });
-  };
-}
+    const model = await prepareTemplate(data, {
+      signal: signal ?? new AbortController().signal,
+      readFile: (path) => bundle.readFile(path, signal ? { signal } : {}),
+    });
+    signal?.throwIfAborted();
+    if (
+      new TextEncoder().encode(JSON.stringify(model)).byteLength >
+      MAX_STATE_BYTES
+    ) {
+      throw new Error("Viewer state exceeds 1 MiB");
+    }
+    return model;
+  },
+};
 
-function escapeInlineJson(source: string): string {
-  return source
-    .replaceAll("<", "\\u003c")
-    .replaceAll(">", "\\u003e")
-    .replaceAll("&", "\\u0026");
-}
-
-export async function loadSlideTemplateBundle(
-  options: Pick<
-    RunSlideTemplateViewerOptions,
-    "context" | "contentCid" | "folder"
-  >,
-  signal: AbortSignal,
-): Promise<PreparedTemplateRuntime> {
-  if (Boolean(options.contentCid) === Boolean(options.folder)) {
-    throw new Error("Provide exactly one Content Bundle CID or local folder");
-  }
-  const expectedSchema = await encodeSchema(slideTemplateType);
-  const readFile = options.folder
-    ? await createFolderReader(options.folder, signal)
-    : async (path: string) => {
-        const node = await options.context.get(options.contentCid!, path, {
-          signal,
-        });
-        if (node.type !== "file")
-          throw new Error(`Expected Bundle file: ${path}`);
-        return node.content;
-      };
-
-  const bundleManifest = parseBundleManifest(
-    await readStreamBytes(await readFile(".bundle.yaml"), signal),
-  );
-  const bundleType = parseBundleType(
-    await readStreamBytes(await readFile(bundleManifest.type), signal),
-  );
-  if (
-    (await encodeSchema(bundleType)).cid.toString() !==
-    expectedSchema.cid.toString()
-  ) {
-    throw new Error("Content Bundle type does not match slide-template");
-  }
-  const data = parseData(
-    await readStreamBytes(await readFile(bundleManifest.entry), signal),
-    bundleType.contentType,
-  );
-  let work = 0;
-  validateSchemaValue(expectedSchema, data, {
-    depth: 64,
-    charge() {
-      if (++work > 100_000) {
-        throw new Error("Viewer validation budget exceeded");
-      }
+export const slideTemplateViewer = defineViewer({
+  name: "ipab-slide-template-viewer",
+  version: "0.0.0",
+  model: templateViewDataSchema,
+  codecs: [slideTemplateCodec],
+  queries: {
+    view_template: {
+      description:
+        "Open the read-only template viewer with metadata, example preview, schema and source.",
+      input: emptyInput,
+      viewUri: TEMPLATE_VIEW_URI,
+      execute(model) {
+        return {
+          content: [{ type: "text", text: model.manifest.title }],
+          structuredContent: { template: model.manifest },
+        };
+      },
     },
-  });
-
-  const prepared = await prepareTemplateRuntime(data, { signal, readFile });
-  signal.throwIfAborted();
-  const serializedState = JSON.stringify(prepared.viewData);
-  if (new TextEncoder().encode(serializedState).byteLength > MAX_STATE_BYTES) {
-    throw new Error("Viewer state exceeds 1 MiB");
-  }
-  return prepared;
-}
-
-export async function runSlideTemplateViewer(
-  options: RunSlideTemplateViewerOptions,
-): Promise<void> {
-  if (options.source !== undefined) {
-    if (options.contentCid !== undefined || options.folder !== undefined) {
-      throw new Error(
-        "Viewer source cannot be combined with folder or contentCid",
-      );
-    }
-    const { source, ...rest } = options;
-    return runSlideTemplateViewer({
-      ...rest,
-      ...(await resolveViewerSource(source)),
-    });
-  }
-
-  const lifetime = new AbortController();
-  const signal = options.signal
-    ? AbortSignal.any([options.signal, lifetime.signal])
-    : lifetime.signal;
-  const frontendRoot = options.frontendRoot ?? DEFAULT_FRONTEND_ROOT;
-
-  const prepared = await loadSlideTemplateBundle(options, signal);
-  const serializedState = JSON.stringify(prepared.viewData);
-
-  const renderPreview = ({ payloadText }: { payloadText: string }) => {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(payloadText);
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error);
-      return { ok: false, errors: [`Invalid JSON: ${message}`] };
-    }
-    const result = prepared.renderPayload(parsed);
-    return result.ok
-      ? { ok: true, html: result.html }
-      : { ok: false, errors: [...result.errors] };
-  };
-
-  try {
-    const mcpApp = defineMcpApp({
-      serverInfo: { name: "ipab-slide-template-viewer", version: "0.0.0" },
-      views: [
-        {
-          name: "template",
-          resourceUri: TEMPLATE_VIEW_URI,
-          async renderHtml({ readAppAsset, signal: requestSignal }) {
-            if (!readAppAsset) throw new Error("Missing App asset reader");
-            const indexBytes = await readAppAsset(
-              `${frontendRoot}/index.html`,
-              requestSignal ? { signal: requestSignal } : {},
-            );
-            const page = new TextDecoder("utf-8", { fatal: true }).decode(
-              indexBytes,
-            );
-            if (
-              page.split(VIEWER_MARKER).length !== 2 ||
-              page.split(STATE_MARKER).length !== 2
-            ) {
-              throw new Error(
-                "Frontend requires exactly one viewer and state marker",
-              );
-            }
-            const viewerHtml = renderToString(
-              createElement(TemplateViewer, prepared.viewData),
-              { identifierPrefix: IDENTIFIER_PREFIX },
-            );
-            requestSignal?.throwIfAborted();
-            return page
-              .replace(
-                STATE_MARKER,
-                () =>
-                  `<script id="ipab-viewer-state" type="application/json">${escapeInlineJson(serializedState)}</script>`,
-              )
-              .replace(VIEWER_MARKER, () => viewerHtml);
+    template_metadata: {
+      description: "Read the template metadata, data contract and example.",
+      input: emptyInput,
+      execute(model) {
+        return {
+          content: [{ type: "text", text: model.manifest.whenToUse }],
+          structuredContent: { template: model.manifest },
+        };
+      },
+    },
+    template_preview: {
+      description:
+        "Read the example preview, or validate and render optional data against the template schema without editing the Bundle. To show custom data in the UI, set viewState.preview to { data }; reset with preview: null.",
+      input: z.object({ data: previewDataSchema.optional() }).strict(),
+      async execute(model, input, { signal }) {
+        const html =
+          input.data === undefined
+            ? model.exampleHtml
+            : await renderTemplatePreview(model, input.data, signal);
+        return {
+          content: [{ type: "text", text: html }],
+          structuredContent: {
+            html,
+            templateCss: model.templateCss,
+            lightThemeCss: model.lightThemeCss,
+            darkThemeCss: model.darkThemeCss,
           },
-        },
-      ],
-      tools: [
-        {
-          name: "view_template",
-          description:
-            "Open the slide template viewer with metadata, schema, example and live preview.",
-          inputSchema: z.object({}).strict(),
-          viewUri: TEMPLATE_VIEW_URI,
-          visibility: ["model", "app"],
-          annotations: { readOnlyHint: true, openWorldHint: false },
-          handler() {
-            return {
-              content: [
-                { type: "text", text: prepared.viewData.manifest.title },
-              ],
-            };
-          },
-        },
-        {
-          name: "renderPreview",
-          description:
-            "Validate a JSON payload and render a slide template preview.",
-          inputSchema: renderPreviewRequestParser,
-          visibility: ["app"],
-          handler(input) {
-            return {
-              content: [],
-              structuredContent: renderPreview(
-                renderPreviewRequestParser.parse(input),
-              ),
-            };
-          },
-        },
-      ],
-    });
-    const running = await startMcpApp({
-      ...options,
-      signal,
-      mcpApp,
-    });
-    await running.closed;
-  } finally {
-    lifetime.abort();
-  }
-}
+        };
+      },
+    },
+  },
+  views: [
+    {
+      resourceUri: TEMPLATE_VIEW_URI,
+      name: "template",
+      assetRoot: "resources/web",
+      entry: "resources/web/index.html",
+    },
+  ],
+  viewState: {
+    schema: templateViewStateSchema,
+    initial: DEFAULT_TEMPLATE_VIEW_STATE,
+    description:
+      "Temporary read-only presentation: theme ('light'|'dark'), sourceOpen (boolean), preview (null for the Bundle example, or { data: JSON } to try custom data, maximum 64 KiB). Set the complete state; use get_view_state to preserve other fields. Custom data is schema-validated by template_preview; invalid data shows an error, never modifies the template or dirty/revision.",
+  },
+});

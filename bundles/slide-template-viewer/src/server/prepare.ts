@@ -9,19 +9,45 @@ import {
   renderSlideToHtml,
   validateSlideData,
 } from "@ipab/slides-spec";
-import type { RenderPreviewResult, TemplateViewData } from "../shared/model.js";
+import type { TemplateViewData } from "../shared/model.js";
 
 const MAX_ENTRY_BYTES = 2 * 1024 * 1024;
 const MAX_STYLE_BYTES = 512 * 1024;
 
+export async function renderTemplatePreview(
+  model: Pick<TemplateViewData, "manifest" | "entrySource">,
+  data: unknown,
+  signal: AbortSignal,
+): Promise<string> {
+  signal.throwIfAborted();
+  validateSlideData(model.manifest, data);
+  const host = createDefaultHostModules();
+  const component = await loadSlideTemplateFromSource(model.entrySource, host);
+  signal.throwIfAborted();
+  const html = renderSlideToHtml(
+    component,
+    {
+      data,
+      resolveAsset: normalizeAssetPath,
+      meta: {
+        slideId: "example",
+        slideIndex: 0,
+        slideCount: 1,
+        deckTitle: model.manifest.title,
+        templateId: model.manifest.id,
+      },
+    },
+    host,
+  );
+  if (new TextEncoder().encode(html).byteLength > 1024 * 1024) {
+    throw new Error("Preview HTML exceeds 1 MiB");
+  }
+  return html;
+}
+
 export interface PrepareTemplateContext {
   readonly signal: AbortSignal;
   readFile(path: string): Promise<ReadableStream<Uint8Array>>;
-}
-
-export interface PreparedTemplateRuntime {
-  readonly viewData: TemplateViewData;
-  renderPayload(payload: unknown): RenderPreviewResult;
 }
 
 async function readBoundedText(
@@ -58,10 +84,10 @@ async function readBoundedText(
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
-export async function prepareTemplateRuntime(
+export async function prepareTemplate(
   data: unknown,
   context: PrepareTemplateContext,
-): Promise<PreparedTemplateRuntime> {
+): Promise<TemplateViewData> {
   const { signal } = context;
   const manifest = parseSlideTemplate(data);
   signal.throwIfAborted();
@@ -86,25 +112,13 @@ export async function prepareTemplateRuntime(
   const templateCss = styleParts.join("\n").trim();
 
   signal.throwIfAborted();
-  const host = createDefaultHostModules();
-  const component = await loadSlideTemplateFromSource(entrySource, host);
-  const exampleHtml = renderSlideToHtml(
-    component,
-    {
-      data: manifest.example,
-      resolveAsset: normalizeAssetPath,
-      meta: {
-        slideId: "example",
-        slideIndex: 0,
-        slideCount: 1,
-        deckTitle: manifest.title,
-        templateId: manifest.id,
-      },
-    },
-    host,
+  const exampleHtml = await renderTemplatePreview(
+    { manifest, entrySource },
+    manifest.example,
+    signal,
   );
 
-  const viewData: TemplateViewData = {
+  return {
     manifest,
     exampleHtml,
     templateCss,
@@ -114,40 +128,4 @@ export async function prepareTemplateRuntime(
     formattedSchema: JSON.stringify(manifest.schema, null, 2),
     formattedExample: JSON.stringify(manifest.example, null, 2),
   };
-
-  return {
-    viewData,
-    renderPayload(payload: unknown): RenderPreviewResult {
-      try {
-        validateSlideData(manifest, payload);
-        const html = renderSlideToHtml(
-          component,
-          {
-            data: payload,
-            resolveAsset: normalizeAssetPath,
-            meta: {
-              slideId: "preview",
-              slideIndex: 0,
-              slideCount: 1,
-              deckTitle: manifest.title,
-              templateId: manifest.id,
-            },
-          },
-          host,
-        );
-        return { ok: true, html };
-      } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : String(error);
-        return { ok: false, errors: [message] };
-      }
-    },
-  };
-}
-
-export async function prepareTemplate(
-  data: unknown,
-  context: PrepareTemplateContext,
-): Promise<TemplateViewData> {
-  const runtime = await prepareTemplateRuntime(data, context);
-  return runtime.viewData;
 }

@@ -1,23 +1,39 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { slideTemplateType } from "@ipab/slides-spec";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import { supportedTypes } from "@ipab/viewer-sdk";
 import { prepareApp } from "@ipab/cli/devtools";
 
-await prepareApp(fileURLToPath(new URL("../", import.meta.url)), {
-  replace: true,
-  supportedTypes: [slideTemplateType],
-});
-const work = mkdtempSync(
-  join(process.cwd(), ".ipab-slide-template-viewer-build-"),
-);
+const distDir = fileURLToPath(new URL("../dist", import.meta.url));
+mkdirSync(distDir, { recursive: true });
+const work = mkdtempSync(join(distDir, ".ipab-slide-template-viewer-build-"));
 const cli = join(
   dirname(fileURLToPath(import.meta.resolve("@ipab/cli/package.json"))),
   "dist",
   "main.js",
 );
 try {
+  const definitionPath = join(work, "viewer.mjs");
+  await build({
+    entryPoints: [
+      fileURLToPath(new URL("../src/server/runtime.ts", import.meta.url)),
+    ],
+    outfile: definitionPath,
+    platform: "node",
+    format: "esm",
+    bundle: true,
+    packages: "external",
+  });
+  const { slideTemplateViewer } = await import(
+    pathToFileURL(definitionPath).href
+  );
+  const types = await supportedTypes(slideTemplateViewer);
+  await prepareApp(fileURLToPath(new URL("../", import.meta.url)), {
+    replace: true,
+    supportedTypes: types.map(({ type }) => type),
+  });
   const result = spawnSync(
     process.execPath,
     [

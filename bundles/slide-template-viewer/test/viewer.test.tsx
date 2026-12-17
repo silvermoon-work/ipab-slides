@@ -1,539 +1,160 @@
 // @vitest-environment jsdom
-import { act, createElement } from "react";
-import { createRoot, hydrateRoot, type Root } from "react-dom/client";
-import { renderToString } from "react-dom/server";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import {
-  IDENTIFIER_PREFIX,
-  type RenderPreviewResult,
-  type TemplateViewData,
-} from "../src/shared/model.js";
-import {
-  buildTemplateViewerModelContext,
-  TemplateViewer,
-} from "../src/shared/viewer.js";
-
-function makeViewData(
-  overrides: Partial<TemplateViewData> = {},
-): TemplateViewData {
-  const schema = {
-    type: "object",
-    additionalProperties: false,
-    required: ["title", "left", "right"],
-    properties: {
-      title: { type: "string", minLength: 1 },
-      left: { type: "string", minLength: 1 },
-      right: { type: "string", minLength: 1 },
-    },
-  };
-  const example = {
-    title: "Before vs After",
-    left: "Manual decks",
-    right: "Open HTML Slides",
-  };
-  return {
-    manifest: {
-      version: 1,
-      id: "two-column",
-      title: "Two Column Comparison",
-      description: "Side-by-side layout for comparing two concepts.",
-      whenToUse: "Use when comparing alternatives, pros/cons, or before/after.",
-      runtime: {
-        react: "^19.0.0",
-        modules: ["react", "lucide-react"],
-      },
-      implementation: {
-        entry: "template.mjs",
-        styles: ["styles.css"],
-      },
-      schema,
-      example,
-    },
-    exampleHtml:
-      '<div class="two-col"><h1>Before vs After</h1><p>Manual decks</p><p>Open HTML Slides</p></div>',
-    templateCss: ".two-col { display: grid; gap: 24px; }",
-    entrySource:
-      "export default function createTemplate({ React }) { return () => null; }",
-    lightThemeCss: ":root { --slide-bg: #f8fafc; --slide-fg: #0f172a; }\n",
-    darkThemeCss: ":root { --slide-bg: #0f172a; --slide-fg: #f8fafc; }\n",
-    formattedSchema: JSON.stringify(schema, null, 2),
-    formattedExample: JSON.stringify(example, null, 2),
-    ...overrides,
-  };
-}
-
-function setEditorValue(editor: HTMLTextAreaElement, value: string): void {
-  act(() => {
-    const descriptor = Object.getOwnPropertyDescriptor(
-      HTMLTextAreaElement.prototype,
-      "value",
-    );
-    descriptor?.set?.call(editor, value);
-    editor.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
+import { TemplateViewer } from "../src/shared/viewer.js";
+import { DEFAULT_TEMPLATE_VIEW_STATE } from "../src/shared/model.js";
+import { makeState, makeViewData } from "./fixtures.js";
 
 let root: Root | undefined;
-
 afterEach(() => {
   act(() => {
     root?.unmount();
   });
   root = undefined;
   document.body.replaceChildren();
-  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
-describe("slide template viewer component", { tags: ["unit"] }, () => {
-  test("SSR renders metadata, guidance, live preview, schema, example, and source", () => {
-    const data = makeViewData();
-    const html = renderToString(createElement(TemplateViewer, data), {
-      identifierPrefix: IDENTIFIER_PREFIX,
-    });
-
-    expect(html).toContain("Two Column Comparison");
-    expect(html).toContain("two-column");
-    expect(html).toContain("v1");
-    expect(html).toContain("^19.0.0");
-    expect(html).toContain("react, lucide-react");
-    expect(html).toContain("comparing alternatives");
-    expect(html).toContain("Before vs After");
-    expect(html).toContain(".two-col { display: grid; gap: 24px; }");
-    expect(html).toContain("--slide-bg: #f8fafc");
-    expect(html).toContain("Valid payload");
-    expect(html).toContain("styles.css");
-    expect(html).toContain("createTemplate");
-  });
-
-  test("SSR handles omitted modules and empty template CSS", () => {
-    const base = makeViewData();
-    const data = makeViewData({
-      manifest: {
-        ...base.manifest,
-        runtime: { react: "^19.0.0" },
-        implementation: { entry: "template.mjs" },
-      },
-      templateCss: "",
-    });
-    const html = renderToString(createElement(TemplateViewer, data));
-    expect(html).toContain("none");
-    expect(html).not.toContain("Styles:");
-  });
-
-  test("hydrates SSR markup with zero React hydration mismatches even if object keys are reordered", () => {
+describe("read-only template rendering", { tags: ["unit"] }, () => {
+  test("renders metadata, session status, preview and annotated semantic elements without editors", () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-    const serverData = makeViewData();
-    const ssrHtml = renderToString(createElement(TemplateViewer, serverData), {
-      identifierPrefix: IDENTIFIER_PREFIX,
-    });
-
-    // Simulate key reordering across serialization while preserving pre-formatted strings
-    const clientData: TemplateViewData = {
-      ...serverData,
-      manifest: {
-        ...serverData.manifest,
-        example: {
-          right: "Open HTML Slides",
-          left: "Manual decks",
-          title: "Before vs After",
+    const container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    let state = makeState();
+    const onDomChange = vi.fn();
+    const onViewStateChange = (
+      patch: Partial<typeof DEFAULT_TEMPLATE_VIEW_STATE>,
+    ) => {
+      state = {
+        ...state,
+        meta: {
+          ...state.meta,
+          viewState: { ...DEFAULT_TEMPLATE_VIEW_STATE, ...patch },
         },
-        schema: {
-          properties: serverData.manifest.schema.properties,
-          required: serverData.manifest.schema.required,
-          additionalProperties: false,
-          type: "object",
-        },
-      },
+      };
+      root!.render(
+        <TemplateViewer
+          state={state}
+          onDomChange={onDomChange}
+          onViewStateChange={onViewStateChange}
+        />,
+      );
     };
-
-    const host = document.createElement("div");
-    host.innerHTML = ssrHtml;
-    document.body.append(host);
-
-    const onRecoverableError = vi.fn();
-    act(() => {
-      root = hydrateRoot(host, createElement(TemplateViewer, clientData), {
-        identifierPrefix: IDENTIFIER_PREFIX,
-        onRecoverableError,
-      });
-    });
-
-    expect(onRecoverableError).not.toHaveBeenCalled();
-    expect(host.querySelector(".ipab-slide-canvas")?.innerHTML).toContain(
-      "Before vs After",
-    );
-  });
-
-  test("dynamically re-renders valid payloads via onRenderPayload, ignores stale responses, and resets cleanly", async () => {
-    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-    vi.useFakeTimers();
-
-    const resolvers: Array<(result: RenderPreviewResult) => void> = [];
-    const onRenderPayload = vi.fn<
-      (payloadText: string) => Promise<RenderPreviewResult>
-    >(
-      () =>
-        new Promise<RenderPreviewResult>((resolve) => {
-          resolvers.push(resolve);
-        }),
-    );
-
-    const host = document.createElement("div");
-    document.body.append(host);
-    root = createRoot(host);
-
-    const data = makeViewData();
     act(() => {
       root!.render(
         <TemplateViewer
-          {...data}
-          onRenderPayload={onRenderPayload}
-          debounceMs={100}
+          state={state}
+          onDomChange={onDomChange}
+          onViewStateChange={onViewStateChange}
         />,
       );
     });
-
-    const editor = host.querySelector<HTMLTextAreaElement>("#payload-editor")!;
-
-    // First valid edit
-    const firstPayload = JSON.stringify(
-      { title: "First Edit", left: "L1", right: "R1" },
-      null,
-      2,
+    expect(container.textContent).toContain("Hero");
+    expect(container.textContent).toContain("Use for opening slides.");
+    expect(container.textContent).toContain("Revision: 0");
+    expect(container.textContent).toContain("Dirty: false");
+    expect(container.textContent).toContain(
+      `Confirmed CID: ${state.meta.confirmedCid}`,
     );
-    setEditorValue(editor, firstPayload);
-    expect(host.querySelector(".preview-status-rendering")?.textContent).toBe(
-      "Rendering…",
-    );
-
-    act(() => {
-      vi.advanceTimersByTime(100);
-    });
-    expect(onRenderPayload).toHaveBeenCalledTimes(1);
-    expect(onRenderPayload).toHaveBeenLastCalledWith(firstPayload);
-
-    // Second valid edit before first resolves (tests stale response ignoring)
-    const secondPayload = JSON.stringify(
-      { title: "Second Edit", left: "L2", right: "R2" },
-      null,
-      2,
-    );
-    setEditorValue(editor, secondPayload);
-    act(() => {
-      vi.advanceTimersByTime(100);
-    });
-    expect(onRenderPayload).toHaveBeenCalledTimes(2);
-    expect(onRenderPayload).toHaveBeenLastCalledWith(secondPayload);
-
-    // Resolve the second (latest) request first, then the stale first request
-    await act(async () => {
-      resolvers[1]!({
-        ok: true,
-        html: '<div class="two-col"><h1>Second Edit</h1></div>',
-      });
-      await Promise.resolve();
-    });
-    expect(host.querySelector(".ipab-slide-canvas")?.innerHTML).toContain(
-      "Second Edit",
-    );
-    expect(host.querySelector(".preview-status-live")?.textContent).toBe(
-      "Custom Payload",
-    );
-
-    await act(async () => {
-      resolvers[0]!({
-        ok: true,
-        html: '<div class="two-col"><h1>Stale First Edit</h1></div>',
-      });
-      await Promise.resolve();
-    });
-    expect(host.querySelector(".ipab-slide-canvas")?.innerHTML).toContain(
-      "Second Edit",
-    );
-    expect(host.querySelector(".ipab-slide-canvas")?.innerHTML).not.toContain(
-      "Stale First Edit",
-    );
-
-    // Editing back to exact formattedExample restores exampleHtml without RPC
-    setEditorValue(editor, data.formattedExample);
-    act(() => {
-      vi.advanceTimersByTime(200);
-    });
-    expect(onRenderPayload).toHaveBeenCalledTimes(2);
-    expect(host.querySelector(".ipab-slide-canvas")?.innerHTML).toContain(
-      "Before vs After",
-    );
-
-    // Server error result displays validation error banner
-    const thirdPayload = JSON.stringify(
-      { title: "Server Fail", left: "L3", right: "R3" },
-      null,
-      2,
-    );
-    setEditorValue(editor, thirdPayload);
-    act(() => {
-      vi.advanceTimersByTime(100);
-    });
-    await act(async () => {
-      resolvers[2]!({
-        ok: false,
-        errors: ["Server Ajv validation failed"],
-      });
-      await Promise.resolve();
-    });
-    expect(host.querySelector(".preview-error-banner")?.textContent).toContain(
-      "Preview paused due to validation error",
-    );
+    expect(container.textContent).toContain("Status: open");
     expect(
-      host.querySelector(".slide-stage")?.getAttribute("data-invalid"),
-    ).toBe("true");
-    expect(host.querySelector('[role="status"]')?.textContent).toContain(
-      "Server Ajv validation failed",
-    );
-
-    // Reset restores exampleHtml and clears error state
-    const resetBtn = host.querySelector<HTMLButtonElement>(".reset-button")!;
-    act(() => {
-      resetBtn.click();
-    });
-    expect(host.querySelector(".preview-error-banner")).toBeNull();
+      container.querySelector("textarea, input, [contenteditable]"),
+    ).toBeNull();
     expect(
-      host.querySelector(".slide-stage")?.getAttribute("data-invalid"),
-    ).toBe("false");
-    expect(host.querySelector(".ipab-slide-canvas")?.innerHTML).toContain(
-      "Before vs After",
-    );
-  });
-
-  test("handles rejected onRenderPayload promises and invalid client-side payloads without calling RPC", async () => {
-    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-    vi.useFakeTimers();
-
-    const onRenderPayload = vi
-      .fn<(_payloadText: string) => Promise<RenderPreviewResult>>()
-      .mockRejectedValue(new Error("RPC transport down"));
-
-    const host = document.createElement("div");
-    document.body.append(host);
-    root = createRoot(host);
-
-    act(() => {
-      root!.render(
-        <TemplateViewer
-          {...makeViewData()}
-          onRenderPayload={onRenderPayload}
-          debounceMs={50}
-        />,
-      );
-    });
-
-    const stage = host.querySelector(".slide-stage")!;
-    const buttons = host.querySelectorAll<HTMLButtonElement>(
-      ".theme-toggle button",
-    );
+      Array.from(container.querySelectorAll("button")).map(
+        (button) => button.textContent,
+      ),
+    ).toEqual(["Light", "Dark"]);
+    for (const element of container.querySelectorAll("[data-ipab-target]")) {
+      for (const attribute of [
+        "data-ipab-label",
+        "data-ipab-kind",
+        "data-ipab-excerpt",
+      ]) {
+        expect(element.hasAttribute(attribute)).toBe(true);
+      }
+    }
+    expect(
+      container.querySelector(
+        'h1[data-ipab-target="template/preview/element/1"]',
+      )?.textContent,
+    ).toBe("Hello World");
+    expect(
+      container
+        .querySelector("img[data-ipab-target]")
+        ?.getAttribute("data-ipab-label"),
+    ).toBe("Diagram");
+    expect(
+      container
+        .querySelector("svg[data-ipab-target]")
+        ?.getAttribute("data-ipab-label"),
+    ).toBe("Icon");
+    expect(
+      container
+        .querySelector('pre[data-ipab-target="template/preview/element/5"]')
+        ?.getAttribute("data-ipab-label"),
+    ).toBe("pre");
+    const buttons = container.querySelectorAll("button");
     act(() => {
       buttons[1]!.click();
     });
-    expect(stage.getAttribute("data-theme")).toBe("dark");
+    expect(
+      container.querySelector(".slide-stage")?.getAttribute("data-theme"),
+    ).toBe("dark");
+    expect(container.querySelector("style")?.textContent).toContain("#000");
     act(() => {
       buttons[0]!.click();
     });
-    expect(stage.getAttribute("data-theme")).toBe("light");
-
-    const editor = host.querySelector<HTMLTextAreaElement>("#payload-editor")!;
-
-    setEditorValue(editor, "{invalid");
-    act(() => {
-      vi.advanceTimersByTime(100);
-    });
-    expect(onRenderPayload).not.toHaveBeenCalled();
-    expect(stage.getAttribute("data-invalid")).toBe("true");
-    expect(host.querySelector(".preview-error-banner")).not.toBeNull();
-    expect(host.querySelector('[role="status"]')?.textContent).toContain(
-      "Invalid JSON:",
-    );
-
-    setEditorValue(editor, JSON.stringify({ title: "Only title" }));
-    act(() => {
-      vi.advanceTimersByTime(100);
-    });
-    expect(onRenderPayload).not.toHaveBeenCalled();
-    expect(host.querySelector('[role="status"]')?.textContent).toContain(
-      'missing required property "left"',
-    );
-
-    setEditorValue(
-      editor,
-      JSON.stringify({ title: "Valid", left: "A", right: "B" }),
-    );
-    act(() => {
-      vi.advanceTimersByTime(50);
-    });
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(onRenderPayload).toHaveBeenCalledTimes(1);
-    expect(host.querySelector('[role="status"]')?.textContent).toContain(
-      "RPC transport down",
-    );
-  });
-
-  test("buildTemplateViewerModelContext formats lightweight metadata and validation counts", () => {
-    const valid = buildTemplateViewerModelContext({
-      templateId: "two-column",
-      templateTitle: "Two Column Comparison",
-      templateVersion: 1,
-      theme: "light",
-      payloadMode: "example",
-      validationStatus: "valid",
-      errorCount: 0,
-    });
-    expect(valid.content).toEqual([
-      {
-        type: "text",
-        text: 'Slide Template Viewer — Template "Two Column Comparison" (id="two-column", v1). Preview: theme=light, payload=example, validation=valid.',
-      },
-    ]);
-    expect(valid.structuredContent).toEqual({
-      app: "ipab-slide-template-viewer",
-      template: {
-        id: "two-column",
-        title: "Two Column Comparison",
-        version: 1,
-      },
-      preview: {
-        theme: "light",
-        payloadMode: "example",
-        validationStatus: "valid",
-        errorCount: 0,
-      },
-    });
-
-    const oneError = buildTemplateViewerModelContext({
-      templateId: "two-column",
-      templateTitle: "Two Column Comparison",
-      templateVersion: 1,
-      theme: "dark",
-      payloadMode: "custom",
-      validationStatus: "invalid",
-      errorCount: 1,
-    });
-    expect(oneError.content?.[0]?.text).toContain(
-      "validation=invalid (1 error)",
-    );
-
-    const twoErrors = buildTemplateViewerModelContext({
-      templateId: "two-column",
-      templateTitle: "Two Column Comparison",
-      templateVersion: 1,
-      theme: "dark",
-      payloadMode: "custom",
-      validationStatus: "invalid",
-      errorCount: 2,
-    });
-    expect(twoErrors.content?.[0]?.text).toContain(
-      "validation=invalid (2 errors)",
-    );
-  });
-
-  test("emits lightweight model context updates across mount, theme, custom payload, validation error, and reset", async () => {
-    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-    vi.useFakeTimers();
-
-    const onModelContextChange =
-      vi.fn<
-        (params: ReturnType<typeof buildTemplateViewerModelContext>) => void
-      >();
-    const onRenderPayload = vi
-      .fn<(payloadText: string) => Promise<RenderPreviewResult>>()
-      .mockResolvedValue({
-        ok: true,
-        html: '<div class="two-col"><h1>Custom</h1></div>',
-      });
-
-    const host = document.createElement("div");
-    document.body.append(host);
-    root = createRoot(host);
+    expect(
+      container.querySelector(".slide-stage")?.getAttribute("data-theme"),
+    ).toBe("light");
+    expect(onDomChange).toHaveBeenCalledTimes(3);
 
     act(() => {
       root!.render(
         <TemplateViewer
-          {...makeViewData()}
-          onRenderPayload={onRenderPayload}
-          onModelContextChange={onModelContextChange}
-          debounceMs={50}
+          state={{
+            ...state,
+            meta: {
+              ...state.meta,
+              revision: 3,
+              dirty: true,
+              confirmedCid: "next",
+              status: "closed",
+            },
+          }}
         />,
       );
     });
+    expect(container.textContent).toContain("Revision: 3");
+    expect(container.textContent).toContain("Dirty: true");
+    expect(container.textContent).toContain("Confirmed CID: next");
+    expect(container.textContent).toContain("Status: closed");
+  });
 
-    const lastContext = () => onModelContextChange.mock.calls.at(-1)?.[0];
-
-    expect(lastContext()?.content).toHaveLength(1);
-    expect(lastContext()?.content?.[0]?.type).toBe("text");
-    expect(lastContext()?.structuredContent).toEqual({
-      app: "ipab-slide-template-viewer",
-      template: {
-        id: "two-column",
-        title: "Two Column Comparison",
-        version: 1,
-      },
-      preview: {
-        theme: "light",
-        payloadMode: "example",
-        validationStatus: "valid",
-        errorCount: 0,
-      },
-    });
-
-    const buttons = host.querySelectorAll<HTMLButtonElement>(
-      ".theme-toggle button",
-    );
+  test("renders templates with omitted modules/styles and an empty stylesheet", () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const data = makeViewData();
+    const container = document.createElement("div");
+    root = createRoot(container);
     act(() => {
-      buttons[1]!.click();
+      root!.render(
+        <TemplateViewer
+          state={makeState({
+            ...data,
+            templateCss: "",
+            manifest: {
+              ...data.manifest,
+              runtime: { react: "^19.0.0" },
+              implementation: { entry: "template.mjs" },
+            },
+          })}
+        />,
+      );
     });
-    expect(lastContext()?.structuredContent?.preview).toEqual({
-      theme: "dark",
-      payloadMode: "example",
-      validationStatus: "valid",
-      errorCount: 0,
-    });
-
-    const editor = host.querySelector<HTMLTextAreaElement>("#payload-editor")!;
-    setEditorValue(
-      editor,
-      JSON.stringify({ title: "Custom", left: "A", right: "B" }, null, 2),
-    );
-    act(() => {
-      vi.advanceTimersByTime(50);
-    });
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(lastContext()?.structuredContent?.preview).toEqual({
-      theme: "dark",
-      payloadMode: "custom",
-      validationStatus: "valid",
-      errorCount: 0,
-    });
-
-    setEditorValue(editor, JSON.stringify({ title: "Missing columns" }));
-    expect(lastContext()?.structuredContent?.preview).toEqual({
-      theme: "dark",
-      payloadMode: "custom",
-      validationStatus: "invalid",
-      errorCount: 2,
-    });
-
-    const resetBtn = host.querySelector<HTMLButtonElement>(".reset-button")!;
-    act(() => {
-      resetBtn.click();
-    });
-    expect(lastContext()?.structuredContent?.preview).toEqual({
-      theme: "dark",
-      payloadMode: "example",
-      validationStatus: "valid",
-      errorCount: 0,
-    });
+    expect(container.textContent).toContain("none");
+    expect(container.textContent).not.toContain("Styles:");
   });
 });

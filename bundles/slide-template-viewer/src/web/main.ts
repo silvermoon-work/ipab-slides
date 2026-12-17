@@ -1,158 +1,201 @@
-import { createElement } from "react";
-import { hydrateRoot } from "react-dom/client";
+import { createElement, createRef } from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
+import { z } from "zod";
 import {
-  connectMcpAppView,
-  type McpAppModelContextParams,
-  type McpAppViewClient,
-} from "@ipab/mcp-apps-sdk/view";
+  bootViewer,
+  mountViewerSelection,
+  type ViewerRuntime,
+  type ViewerSelectionController,
+  type ViewerSessionState,
+} from "@ipab/viewer-sdk/view";
 import {
-  IDENTIFIER_PREFIX,
-  type RenderPreviewResult,
+  DEFAULT_TEMPLATE_VIEW_STATE,
+  templateViewStateSchema,
+  type PreviewRenderState,
   type TemplateViewData,
+  type TemplateViewState,
 } from "../shared/model.js";
-import { TemplateViewer } from "../shared/viewer.js";
+import { TemplateViewer, type PreviewDataHandle } from "../shared/viewer.js";
 import "reveal.js/reveal.css";
 import "./style.css";
 
-const MAX_STATE_BYTES = 6 * 1024 * 1024;
-
-export function parseRenderPreviewResult(value: unknown): RenderPreviewResult {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error("Invalid renderPreview response");
-  }
-  const record = value as Record<string, unknown>;
-  if (record.ok === true && typeof record.html === "string") {
-    return { ok: true, html: record.html };
-  }
-  if (
-    record.ok === false &&
-    Array.isArray(record.errors) &&
-    record.errors.every((item): item is string => typeof item === "string")
-  ) {
-    return { ok: false, errors: record.errors };
-  }
-  throw new Error("Malformed renderPreview response");
-}
-
-export async function hydrateTemplateViewer(
-  options: {
-    readonly connect?: () => Promise<
-      Pick<McpAppViewClient, "callTool" | "close"> &
-        Partial<
-          Pick<McpAppViewClient, "scheduleModelContext" | "updateModelContext">
-        >
-    >;
-    readonly signal?: AbortSignal;
-    readonly onRecoverableError?: (error: unknown) => void;
-  } = {},
-): Promise<{ close(this: void): void }> {
-  const container = document.getElementById("ipab-viewer");
-  const stateElement = document.getElementById("ipab-viewer-state");
-  if (!container || !stateElement) {
-    throw new Error("Missing SSR viewer or state");
-  }
-  const source = stateElement.textContent;
-  if (new TextEncoder().encode(source).byteLength > MAX_STATE_BYTES) {
-    throw new Error("Viewer state exceeds its encoded byte limit");
-  }
-  const data = JSON.parse(source) as TemplateViewData;
-
-  const connection = await (
-    options.connect ??
-    (() =>
-      connectMcpAppView({
-        appInfo: { name: "ipab-slide-template-view", version: "0.0.0" },
-      }))
-  )();
-  if (options.signal?.aborted) {
-    connection.close();
-    options.signal.throwIfAborted();
-  }
-
-  let closed = false;
-  let lastContextKey: string | null = null;
-
-  const onModelContextChange = (params: McpAppModelContextParams): void => {
-    if (closed) return;
-    const scheduleModelContext = connection.scheduleModelContext;
-    if (!scheduleModelContext) return;
-    const nextKey = JSON.stringify(params);
-    if (nextKey === lastContextKey) return;
-    lastContextKey = nextKey;
-    const rollback = () => {
-      if (lastContextKey === nextKey) {
-        lastContextKey = null;
-      }
-    };
-    try {
-      const pending = scheduleModelContext.call(connection, params);
-      void Promise.resolve(pending).catch(rollback);
-    } catch {
-      rollback();
-    }
+export function mountTemplateViewer(
+  container: HTMLElement,
+  runtime: ViewerRuntime<TemplateViewData>,
+): () => void {
+  const root = createRoot(container);
+  const previewDataRef = createRef<PreviewDataHandle>();
+  let selection: ViewerSelectionController | undefined;
+  let disposed = false;
+  let previewKey = "";
+  let preview: PreviewRenderState = { status: "loading" };
+  let pendingPreview = Promise.resolve();
+  const syncDom = () => {
+    // Let the SDK assign citation refs before pruning or relabeling selections.
+    queueMicrotask(() => {
+      selection?.syncDom();
+    });
+  };
+  let viewStateQueue = Promise.resolve();
+  const updateViewState = (patch: Partial<TemplateViewState>) => {
+    const task = viewStateQueue.then(async () => {
+      const current = templateViewStateSchema.parse(
+        runtime.current.meta.viewState ?? DEFAULT_TEMPLATE_VIEW_STATE,
+      );
+      const next = { ...current, ...patch };
+      if (JSON.stringify(current) !== JSON.stringify(next))
+        await runtime.setViewState(next);
+    });
+    viewStateQueue = task.catch(reportViewerError);
+    return task;
+  };
+  const onViewStateChange = (patch: Partial<TemplateViewState>) => {
+    void updateViewState(patch);
+  };
+  const onRenderPreview = async (
+    data: NonNullable<TemplateViewState["preview"]>["data"],
+  ) => {
+    const result = await runtime.query("template_preview", { data });
+    if (result.isError) throw new Error(JSON.stringify(result.content));
+    return z.object({ html: z.string() }).parse(result.structuredContent).html;
   };
 
-  const onRenderPayload = async (
-    payloadText: string,
-  ): Promise<RenderPreviewResult> => {
-    const raw = await connection.callTool("renderPreview", { payloadText });
-    if (raw.isError) throw new Error(JSON.stringify(raw.content));
-    return parseRenderPreviewResult(raw.structuredContent);
-  };
-
-  let root: ReturnType<typeof hydrateRoot>;
-  try {
-    root = hydrateRoot(
-      container,
-      createElement(TemplateViewer, {
-        ...data,
-        onRenderPayload,
-        onModelContextChange,
-      }),
-      {
-        identifierPrefix: IDENTIFIER_PREFIX,
-        onRecoverableError(error) {
-          if (options.onRecoverableError) {
-            options.onRecoverableError(error);
-          } else {
-            console.error("Slide Template Viewer hydration failed", error);
+  const render = (state: ViewerSessionState<TemplateViewData>) => {
+    const viewState = templateViewStateSchema.parse(
+      state.meta.viewState ?? DEFAULT_TEMPLATE_VIEW_STATE,
+    );
+    const key = JSON.stringify([state.meta.bundle.cid, viewState.preview]);
+    if (key !== previewKey) {
+      previewKey = key;
+      preview = { status: "loading" };
+      if (viewState.preview !== null) {
+        const complete = (result: PreviewRenderState) => {
+          if (disposed || key !== previewKey) return;
+          preview = result;
+          try {
+            render(runtime.current);
+          } catch (error) {
+            reportViewerError(error);
           }
+        };
+        pendingPreview = onRenderPreview(viewState.preview.data).then(
+          (html) => {
+            complete({ status: "ready", html });
+          },
+          (error: unknown) => {
+            complete({
+              status: "error",
+              message: error instanceof Error ? error.message : String(error),
+            });
+          },
+        );
+      } else {
+        pendingPreview = Promise.resolve();
+      }
+    }
+    flushSync(() => {
+      root.render(
+        createElement(TemplateViewer, {
+          state,
+          onDomChange: syncDom,
+          onViewStateChange,
+          preview,
+          previewDataRef,
+        }),
+      );
+    });
+  };
+
+  let unsubscribe: (() => void) | undefined;
+  try {
+    render(runtime.current);
+    // Commit updated targets before the selection subscriber applies Agent focus.
+    unsubscribe = runtime.subscribe((state) => {
+      try {
+        render(state);
+      } catch (error) {
+        reportViewerError(error);
+      }
+    });
+    selection = mountViewerSelection(runtime, {
+      strategy: {
+        type: "dom",
+        root: container,
+        onFocusTarget(locator) {
+          const findTarget = () =>
+            Array.from(container.querySelectorAll("[data-ipab-target]")).find(
+              (item) => item.getAttribute("data-ipab-target") === locator,
+            );
+          const reveal = () => {
+            if (disposed) return;
+            if (locator === "template/source") {
+              const details = container.querySelector<HTMLDetailsElement>(
+                ".source-section details",
+              )!;
+              details.open = true;
+              return updateViewState({ sourceOpen: true }).then(() => {
+                selection?.syncDom();
+              });
+            }
+            if (locator === "template/preview/data") {
+              flushSync(() => {
+                previewDataRef.current?.reveal();
+              });
+              selection?.syncDom();
+            }
+            return undefined;
+          };
+          if (
+            locator.startsWith("template/preview/") &&
+            locator !== "template/preview/data" &&
+            !findTarget()
+          ) {
+            return pendingPreview.then(reveal);
+          }
+          return reveal();
         },
       },
-    );
+      zIndex: { overlay: 20, dock: 30 },
+    });
+    selection.syncDom();
   } catch (error) {
-    connection.close();
+    disposed = true;
+    unsubscribe?.();
+    root.unmount();
     throw error;
   }
-
-  const close = () => {
-    if (closed) return;
-    closed = true;
-    lastContextKey = null;
-    window.removeEventListener("pagehide", close);
-    options.signal?.removeEventListener("abort", close);
-    try {
-      const pending = connection.updateModelContext?.(null);
-      void Promise.resolve(pending).catch(() => {});
-    } catch {
-      // Ignore model-context clear failures during teardown.
-    }
-    try {
-      root.unmount();
-    } finally {
-      connection.close();
-    }
+  return () => {
+    disposed = true;
+    unsubscribe();
+    selection.dispose();
+    root.unmount();
   };
-  window.addEventListener("pagehide", close, { once: true });
-  options.signal?.addEventListener("abort", close, { once: true });
-  return { close };
 }
 
-void hydrateTemplateViewer().catch((error: unknown) => {
+export async function startTemplateViewer(): Promise<{ dispose(): void }> {
+  const container = document.getElementById("ipab-viewer");
+  if (!container) throw new Error("Missing viewer container");
+  const viewer = await bootViewer<TemplateViewData, HTMLElement>({
+    appInfo: { name: "ipab-slide-template-view", version: "0.0.0" },
+    container,
+    mount: mountTemplateViewer,
+  });
+  const dispose = () => {
+    window.removeEventListener("pagehide", dispose);
+    viewer.dispose();
+  };
+  window.addEventListener("pagehide", dispose, { once: true });
+  return { dispose };
+}
+
+function reportViewerError(error: unknown): void {
   console.error(error);
   const alert = document.createElement("p");
   alert.setAttribute("role", "alert");
   alert.textContent =
     error instanceof Error ? error.message : "Viewer startup failed.";
   document.body.append(alert);
-});
+}
+
+void startTemplateViewer().catch(reportViewerError);
