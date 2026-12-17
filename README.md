@@ -17,7 +17,7 @@ pnpm install
 pnpm check
 ```
 
-The apps target `@ipab/viewer-sdk@0.2.0` (with `@ipab/cli@0.1.0-rc.21`). Both
+The apps target `@ipab/viewer-sdk@0.2.1` (with `@ipab/cli@0.1.0-rc.21`). Both
 UIs are read-only, self-contained MCP Apps views with bidirectional citations
 and non-dirty `viewState` served over the zero-port `ipab.mcp` channel, while
 Agent-only operators handle editing and saving.

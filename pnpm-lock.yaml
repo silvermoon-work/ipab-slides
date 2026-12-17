@@ -19,8 +19,8 @@ catalogs:
       specifier: 0.1.0-rc.21
       version: 0.1.0-rc.21
     '@ipab/viewer-sdk':
-      specifier: 0.2.0
-      version: 0.2.0
+      specifier: 0.2.1
+      version: 0.2.1
     '@ipld/car':
       specifier: 5.4.6
       version: 5.4.6
@@ -154,7 +154,7 @@ importers:
         version: link:../../packages/slides-spec
       '@ipab/viewer-sdk':
         specifier: 'catalog:'
-        version: 0.2.0(supports-color@10.2.2)
+        version: 0.2.1(supports-color@10.2.2)
       react:
         specifier: 'catalog:'
         version: 19.3.1
@@ -249,7 +249,7 @@ importers:
         version: link:../../packages/slides-spec
       '@ipab/viewer-sdk':
         specifier: 'catalog:'
-        version: 0.2.0(supports-color@10.2.2)
+        version: 0.2.1(supports-color@10.2.2)
       react:
         specifier: 'catalog:'
         version: 19.3.1
@@ -724,8 +724,8 @@ packages:
     resolution: {integrity: sha512-XMLKl1sSPNZmRzZjSWh1v7Mrw8kbCJWNBd5srvyo9smCo+CCDBOmlbXdb21GEu/vGgYGiB5d39GgMyHPnF/JAg==}
     engines: {node: '>=22.20.0'}
 
-  '@ipab/viewer-sdk@0.2.0':
-    resolution: {integrity: sha512-RTUoD5H8K2SVuseI7b15Pm0yXMu7/0JBhhooanXzyydAKmCGTpm50/peM4eoHs21O1o3vpi/L4uhbAfwqOIljA==}
+  '@ipab/viewer-sdk@0.2.1':
+    resolution: {integrity: sha512-24mM2Yzn77sMFBqSKI7VKcedMDsqqeClqPE3PQyMzEnseeqOu6MMi4SlDBdOwH8cZSrt5GHUoSJFrpYadvlqSg==}
     engines: {node: '>=22.20.0'}
 
   '@ipab/web-app-sdk@0.1.0-rc.1':
@@ -3223,7 +3223,7 @@ snapshots:
       - '@cfworker/json-schema'
       - supports-color
 
-  '@ipab/viewer-sdk@0.2.0(supports-color@10.2.2)':
+  '@ipab/viewer-sdk@0.2.1(supports-color@10.2.2)':
     dependencies:
       '@ipab/app-sdk': 0.1.0
       '@ipab/bundle': 0.1.0(supports-color@10.2.2)

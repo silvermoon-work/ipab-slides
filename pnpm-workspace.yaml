@@ -14,7 +14,7 @@ catalog:
   "@ipab/bundle-builder": 0.1.0-rc.13
   "@ipab/cli": 0.1.0-rc.21
   "@ipab/ipfs-store": 0.1.0-rc.9
-  "@ipab/viewer-sdk": 0.2.0
+  "@ipab/viewer-sdk": 0.2.1
   "@ipld/car": 5.4.6
   ajv: 8.20.0
   "@modelcontextprotocol/sdk": 1.32.2
@@ -51,7 +51,7 @@ minimumReleaseAgeExclude:
   - "@ipab/cli@0.1.0-rc.21"
   - "@ipab/ipfs-store@0.1.0-rc.9 || 0.1.0"
   - "@ipab/mcp-apps-sdk@0.1.0"
-  - "@ipab/viewer-sdk@0.2.0"
+  - "@ipab/viewer-sdk@0.2.1"
   - "@ipab/hub-protocol@0.1.0-rc.0"
   - "@ipab/web-app-sdk@0.1.0-rc.1"
   - "@ipab/app-protocol@0.1.0"

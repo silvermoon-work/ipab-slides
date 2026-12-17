@@ -1,7 +1,7 @@
 # Slide Template Viewer
 
 Private, read-only IPAB App Bundle for inspecting `slide-template` v1 Bundles
-defined by `@ipab/slides-spec`, powered by `@ipab/viewer-sdk@0.2.0`.
+defined by `@ipab/slides-spec`, powered by `@ipab/viewer-sdk@0.2.1`.
 
 The UI shows template metadata, selection guidance (`whenToUse`), the example
 layout in a 16:9 reveal.js-styled canvas with Light/Dark themes, JSON Schema,
